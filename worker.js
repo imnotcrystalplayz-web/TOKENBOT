@@ -1,9 +1,6 @@
 
 import { DurableObject } from "cloudflare:workers";
 
-const ROBLOX_REDIRECT_URI =
-  "https://tokenbot.imnotcrystalplayz.workers.dev/roblox/callback";
-
 // ==========================================
 // TOKEN DATABASE
 // ==========================================
@@ -34,14 +31,6 @@ export class TokenDatabase extends DurableObject {
         action TEXT NOT NULL,
         moderator_id TEXT,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-      );
-
-      CREATE TABLE IF NOT EXISTS oauth_pending (
-        state TEXT PRIMARY KEY,
-        discord_id TEXT NOT NULL,
-        expected_username TEXT NOT NULL,
-        code_verifier TEXT NOT NULL,
-        expires_at INTEGER NOT NULL
       );
     `);
   }
@@ -77,8 +66,7 @@ export class TokenDatabase extends DurableObject {
           return Response.json({ error: "INSUFFICIENT" });
         }
 
-        const operation =
-          action === "give" ? "+" : "-";
+        const operation = action === "give" ? "+" : "-";
 
         sql.exec(
           `UPDATE users SET balance = balance ${operation} ? WHERE discord_id = ?`,
@@ -132,78 +120,8 @@ export class TokenDatabase extends DurableObject {
         });
       }
 
-      if (action === "create_oauth") {
-        sql.exec(`
-          INSERT INTO oauth_pending
-          (state, discord_id, expected_username, code_verifier, expires_at)
-          VALUES (?, ?, ?, ?, ?)
-        `,
-          data.state,
-          String(data.discord_id),
-          data.expected_username,
-          data.code_verifier,
-          data.expires_at
-        );
-
-        return Response.json({ success: true });
-      }
-
-      if (action === "get_oauth") {
-        const pending = sql.exec(
-          "SELECT * FROM oauth_pending WHERE state = ?",
-          data.state
-        ).toArray()[0];
-
-        if (!pending) {
-          return Response.json({ pending: null });
-        }
-
-        if (pending.expires_at < Date.now()) {
-          sql.exec(
-            "DELETE FROM oauth_pending WHERE state = ?",
-            data.state
-          );
-
-          return Response.json({ pending: null });
-        }
-
-        return Response.json({ pending });
-      }
-
-      if (action === "delete_oauth") {
-        sql.exec(
-          "DELETE FROM oauth_pending WHERE state = ?",
-          data.state
-        );
-
-        return Response.json({ success: true });
-      }
-
-      if (action === "complete_oauth") {
-        const pending = sql.exec(
-          "SELECT * FROM oauth_pending WHERE state = ?",
-          data.state
-        ).toArray()[0];
-
-        if (!pending) {
-          return Response.json({ error: "EXPIRED" });
-        }
-
-        sql.exec(
-          "DELETE FROM oauth_pending WHERE state = ?",
-          data.state
-        );
-
-        if (pending.expires_at < Date.now()) {
-          return Response.json({ error: "EXPIRED" });
-        }
-
-        if (
-          pending.expected_username.toLowerCase() !==
-          String(data.username).toLowerCase()
-        ) {
-          return Response.json({ error: "USERNAME_MISMATCH" });
-        }
+      if (action === "register_roblox") {
+        account(data.discord_id);
 
         const existing = sql.exec(
           "SELECT discord_id FROM users WHERE roblox_id = ?",
@@ -212,12 +130,10 @@ export class TokenDatabase extends DurableObject {
 
         if (
           existing &&
-          existing.discord_id !== pending.discord_id
+          existing.discord_id !== String(data.discord_id)
         ) {
           return Response.json({ error: "ALREADY_LINKED" });
         }
-
-        account(pending.discord_id);
 
         try {
           sql.exec(`
@@ -226,17 +142,18 @@ export class TokenDatabase extends DurableObject {
             WHERE discord_id = ?
           `,
             String(data.roblox_id),
-            String(data.username),
-            pending.discord_id
+            String(data.roblox_username),
+            String(data.discord_id)
           );
-        } catch {
+        } catch (error) {
+          console.error("Roblox database update:", error);
           return Response.json({ error: "ALREADY_LINKED" });
         }
 
         return Response.json({
           success: true,
-          username: data.username,
-          roblox_id: data.roblox_id
+          username: data.roblox_username,
+          id: data.roblox_id
         });
       }
 
@@ -244,6 +161,7 @@ export class TokenDatabase extends DurableObject {
         { error: "Unknown database action" },
         { status: 400 }
       );
+
     } catch (error) {
       console.error("Database error:", error);
       return Response.json(
@@ -308,8 +226,17 @@ const COMMANDS = [
     }]
   },
 
-  { name: "robloxregister", description: "Link your Roblox account using OAuth", options: [ROBLOX_USERNAME] },
-  { name: "rblxreg", description: "Link your Roblox account using OAuth", options: [ROBLOX_USERNAME] },
+  {
+    name: "robloxregister",
+    description: "Register your Roblox username",
+    options: [ROBLOX_USERNAME]
+  },
+
+  {
+    name: "rblxreg",
+    description: "Register your Roblox username",
+    options: [ROBLOX_USERNAME]
+  },
 
   { name: "youtubeverify", description: "Verify your YouTube subscriptions" }
 ];
@@ -324,25 +251,6 @@ function reply(content, ephemeral = false) {
     data: {
       content,
       ...(ephemeral ? { flags: 64 } : {})
-    }
-  });
-}
-
-function oauthReply(content, link) {
-  return Response.json({
-    type: 4,
-    data: {
-      content,
-      flags: 64,
-      components: [{
-        type: 1,
-        components: [{
-          type: 2,
-          style: 5,
-          label: "Connect Roblox Account",
-          url: link
-        }]
-      }]
     }
   });
 }
@@ -376,39 +284,7 @@ async function database(env, action, data = {}) {
 }
 
 // ==========================================
-// RANDOM VALUES / PKCE
-// ==========================================
-
-function base64url(bytes) {
-  let binary = "";
-
-  for (const byte of bytes) {
-    binary += String.fromCharCode(byte);
-  }
-
-  return btoa(binary)
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/g, "");
-}
-
-function randomValue(length = 32) {
-  const bytes = new Uint8Array(length);
-  crypto.getRandomValues(bytes);
-  return base64url(bytes);
-}
-
-async function createCodeChallenge(verifier) {
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(verifier)
-  );
-
-  return base64url(new Uint8Array(digest));
-}
-
-// ==========================================
-// OWNER DM
+// DISCORD OWNER DM
 // ==========================================
 
 async function sendOwnerDM(env, message) {
@@ -451,45 +327,114 @@ async function sendOwnerDM(env, message) {
 }
 
 // ==========================================
-// ROBLOX REGISTRATION
+// ROBLOX USERNAME LOOKUP
 // ==========================================
 
-async function startRobloxRegistration(interaction, env, username) {
-  if (!env.ROBLOX_CLIENT_ID || !env.ROBLOX_CLIENT_SECRET) {
-    return reply("Roblox OAuth settings are missing.", true);
+async function lookupRobloxUsername(username) {
+  const response = await fetch(
+    "https://users.roblox.com/v1/usernames/users",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        usernames: [username],
+        excludeBannedUsers: false
+      })
+    }
+  );
+
+  if (!response.ok) {
+    throw new Error("Roblox API unavailable");
   }
 
-  const discordId =
-    interaction.member?.user?.id ?? interaction.user?.id;
+  const result = await response.json();
 
-  const state = randomValue(32);
-  const verifier = randomValue(32);
+  if (!result.data || result.data.length === 0) {
+    return null;
+  }
 
-  await database(env, "create_oauth", {
-    state,
-    discord_id: discordId,
-    expected_username: username.trim(),
-    code_verifier: verifier,
-    expires_at: Date.now() + 10 * 60 * 1000
-  });
+  return result.data[0];
+}
 
-  const startUrl = new URL(
-    "https://tokenbot.imnotcrystalplayz.workers.dev/roblox/start"
+// ==========================================
+// DISCORD INTERACTION FOLLOW-UP
+// ==========================================
+
+async function editInteractionResponse(env, interaction, content) {
+  const response = await fetch(
+    `https://discord.com/api/v10/webhooks/${env.DISCORD_APPLICATION_ID}/${interaction.token}/messages/@original`,
+    {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ content })
+    }
   );
 
-  startUrl.searchParams.set("state", state);
+  if (!response.ok) {
+    console.error(
+      "Discord follow-up failed:",
+      await response.text()
+    );
+  }
+}
 
-  return oauthReply(
-    `You're registering **${username}**. Continue to Roblox to authorize your account. This link expires in 10 minutes.`,
-    startUrl.toString()
-  );
+async function processRobloxRegistration(interaction, env, username) {
+  try {
+    const robloxUser = await lookupRobloxUsername(username);
+
+    if (!robloxUser) {
+      await editInteractionResponse(
+        env,
+        interaction,
+        `Roblox username **${username}** was not found. Check the spelling and try again.`
+      );
+      return;
+    }
+
+    const discordId =
+      interaction.member?.user?.id ?? interaction.user?.id;
+
+    const result = await database(env, "register_roblox", {
+      discord_id: discordId,
+      roblox_id: robloxUser.id,
+      roblox_username: robloxUser.name
+    });
+
+    if (result.error === "ALREADY_LINKED") {
+      await editInteractionResponse(
+        env,
+        interaction,
+        "That Roblox account is already registered to another Discord account."
+      );
+      return;
+    }
+
+    await editInteractionResponse(
+      env,
+      interaction,
+      `Roblox registration successful!\n\nUsername: **${robloxUser.name}**\nRoblox User ID: **${robloxUser.id}**`
+    );
+
+  } catch (error) {
+    console.error("Roblox registration error:", error);
+
+    await editInteractionResponse(
+      env,
+      interaction,
+      "Could not register your Roblox account. Roblox's API may be unavailable. Please try again."
+    );
+  }
 }
 
 // ==========================================
 // COMMAND HANDLER
 // ==========================================
 
-async function handleCommand(interaction, env) {
+async function handleCommand(interaction, env, ctx) {
   const name = interaction.data.name;
   const options = interaction.data.options ?? [];
 
@@ -497,9 +442,9 @@ async function handleCommand(interaction, env) {
     interaction.member?.user?.id ?? interaction.user?.id;
 
   const discordUsername =
-    interaction.member?.nick ??
     interaction.member?.user?.global_name ??
     interaction.user?.global_name ??
+    interaction.member?.user?.username ??
     interaction.user?.username ??
     "Unknown user";
 
@@ -512,8 +457,13 @@ async function handleCommand(interaction, env) {
 
   if (["tb", "tokenbal", "tokenbalance"].includes(name)) {
     const result = await database(env, "balance", { user: userId });
-    return reply(`You have **${result.balance.toLocaleString()} tokens**!`);
+
+    return reply(
+      `You have **${result.balance.toLocaleString()} tokens**!`
+    );
   }
+
+  // MODERATOR COMMANDS
 
   const moderatorCommands = [
     "give", "take", "reset", "tbs",
@@ -522,7 +472,10 @@ async function handleCommand(interaction, env) {
 
   if (moderatorCommands.includes(name)) {
     if (!isModerator(interaction, env)) {
-      return reply("You need the Token Handler role to use this command.", true);
+      return reply(
+        "You need the Token Handler role to use this command.",
+        true
+      );
     }
 
     if (["tbs", "tokenbalspect", "tokenbalancespectation"].includes(name)) {
@@ -541,7 +494,10 @@ async function handleCommand(interaction, env) {
       });
 
       if (result.error === "INSUFFICIENT") {
-        return reply("That user does not have enough tokens.", true);
+        return reply(
+          "That user does not have enough tokens.",
+          true
+        );
       }
 
       const verb = name === "give" ? "Gave" : "Took";
@@ -567,15 +523,48 @@ async function handleCommand(interaction, env) {
     }
   }
 
+  // ROBLOX REGISTRATION
+
+  if (name === "robloxregister" || name === "rblxreg") {
+    const username = getOption(options, "username")?.trim();
+
+    if (!username || !/^[a-zA-Z0-9_]{3,20}$/.test(username)) {
+      return reply("Enter a valid Roblox username.", true);
+    }
+
+    // Defer immediately so Roblox API lookup doesn't exceed
+    // Discord's initial interaction response deadline.
+    ctx.waitUntil(
+      processRobloxRegistration(interaction, env, username)
+    );
+
+    return Response.json({
+      type: 5,
+      data: {
+        flags: 64
+      }
+    });
+  }
+
+  // PURCHASE REQUEST
+
   if (name === "requestbuy") {
-    const roblox = await database(env, "roblox", { user: userId });
+    const roblox = await database(env, "roblox", {
+      user: userId
+    });
 
     if (!roblox.username) {
-      return reply("You must register your Roblox account first.", true);
+      return reply(
+        "You must register your Roblox account first using /robloxregister.",
+        true
+      );
     }
 
     const item = getOption(options, "item");
-    const account = await database(env, "balance", { user: userId });
+
+    const account = await database(env, "balance", {
+      user: userId
+    });
 
     await sendOwnerDM(
       env,
@@ -586,15 +575,7 @@ async function handleCommand(interaction, env) {
     return reply("Your purchase request has been sent!");
   }
 
-  if (name === "robloxregister" || name === "rblxreg") {
-    const username = getOption(options, "username");
-
-    if (!username || !/^[a-zA-Z0-9_]{3,20}$/.test(username)) {
-      return reply("Enter a valid Roblox username.", true);
-    }
-
-    return startRobloxRegistration(interaction, env, username);
-  }
+  // YOUTUBE PLACEHOLDER
 
   if (name === "youtubeverify") {
     return reply(
@@ -604,178 +585,6 @@ async function handleCommand(interaction, env) {
   }
 
   return reply("Unknown command.", true);
-}
-
-// ==========================================
-// ROBLOX OAUTH ROUTES
-// ==========================================
-
-async function robloxStart(request, env) {
-  const url = new URL(request.url);
-  const state = url.searchParams.get("state");
-
-  if (!state) {
-    return new Response("Missing authorization state.", { status: 400 });
-  }
-
-  const result = await database(env, "get_oauth", { state });
-  const pending = result.pending;
-
-  if (!pending) {
-    return new Response(
-      "This registration link has expired. Run the Discord command again.",
-      { status: 400 }
-    );
-  }
-
-  const challenge = await createCodeChallenge(pending.code_verifier);
-
-  const authorizeUrl = new URL(
-    "https://apis.roblox.com/oauth/v1/authorize"
-  );
-
-  authorizeUrl.searchParams.set("client_id", env.ROBLOX_CLIENT_ID);
-  authorizeUrl.searchParams.set("redirect_uri", ROBLOX_REDIRECT_URI);
-  authorizeUrl.searchParams.set("response_type", "code");
-  authorizeUrl.searchParams.set("scope", "openid profile");
-  authorizeUrl.searchParams.set("state", state);
-  authorizeUrl.searchParams.set("code_challenge", challenge);
-  authorizeUrl.searchParams.set("code_challenge_method", "S256");
-
-  return Response.redirect(authorizeUrl.toString(), 302);
-}
-
-async function robloxCallback(request, env) {
-  const url = new URL(request.url);
-  const state = url.searchParams.get("state");
-  const code = url.searchParams.get("code");
-  const oauthError = url.searchParams.get("error");
-
-  if (!state) {
-    return new Response("Missing OAuth state.", { status: 400 });
-  }
-
-  if (oauthError || !code) {
-    await database(env, "delete_oauth", { state });
-
-    return new Response(
-      "Roblox authorization was cancelled or denied. You can try again in Discord.",
-      { status: 400 }
-    );
-  }
-
-  const pendingResult = await database(env, "get_oauth", { state });
-  const pending = pendingResult.pending;
-
-  if (!pending) {
-    return new Response(
-      "This registration has expired. Run /robloxregister again.",
-      { status: 400 }
-    );
-  }
-
-  try {
-    const tokenBody = new URLSearchParams({
-      grant_type: "authorization_code",
-      code,
-      code_verifier: pending.code_verifier,
-      client_id: env.ROBLOX_CLIENT_ID,
-      client_secret: env.ROBLOX_CLIENT_SECRET,
-      redirect_uri: ROBLOX_REDIRECT_URI
-    });
-
-    const tokenResponse = await fetch(
-      "https://apis.roblox.com/oauth/v1/token",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded"
-        },
-        body: tokenBody
-      }
-    );
-
-    const tokens = await tokenResponse.json();
-
-    if (!tokenResponse.ok || !tokens.access_token) {
-      console.error("Roblox token exchange failed:", tokens);
-      await database(env, "delete_oauth", { state });
-
-      return new Response(
-        "Roblox authorization failed. Please run the Discord command again.",
-        { status: 400 }
-      );
-    }
-
-    const userResponse = await fetch(
-      "https://apis.roblox.com/oauth/v1/userinfo",
-      {
-        headers: {
-          Authorization: `Bearer ${tokens.access_token}`
-        }
-      }
-    );
-
-    const robloxUser = await userResponse.json();
-
-    if (
-      !userResponse.ok ||
-      !robloxUser.sub ||
-      !robloxUser.preferred_username
-    ) {
-      console.error("Roblox user info failed:", robloxUser);
-      await database(env, "delete_oauth", { state });
-
-      return new Response(
-        "Could not retrieve your Roblox account information.",
-        { status: 400 }
-      );
-    }
-
-    const result = await database(env, "complete_oauth", {
-      state,
-      roblox_id: robloxUser.sub,
-      username: robloxUser.preferred_username
-    });
-
-    if (result.error === "USERNAME_MISMATCH") {
-      return new Response(
-        "The authorized Roblox account does not match the username you entered. Run the command again with the correct username.",
-        { status: 400 }
-      );
-    }
-
-    if (result.error === "ALREADY_LINKED") {
-      return new Response(
-        "This Roblox account is already linked to another Discord account.",
-        { status: 409 }
-      );
-    }
-
-    if (!result.success) {
-      return new Response(
-        "Your registration expired. Run the Discord command again.",
-        { status: 400 }
-      );
-    }
-
-    return new Response(
-      `Roblox account successfully linked!\n\nUsername: ${result.username}\n\nYou can return to Discord now.`,
-      {
-        status: 200,
-        headers: { "Content-Type": "text/plain; charset=utf-8" }
-      }
-    );
-  } catch (error) {
-    console.error("Roblox OAuth callback error:", error);
-
-    await database(env, "delete_oauth", { state });
-
-    return new Response(
-      "Something went wrong during Roblox registration. Please try again.",
-      { status: 500 }
-    );
-  }
 }
 
 // ==========================================
@@ -795,7 +604,10 @@ function hexToBytes(hex) {
   const bytes = new Uint8Array(hex.length / 2);
 
   for (let i = 0; i < bytes.length; i++) {
-    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    bytes[i] = parseInt(
+      hex.slice(i * 2, i * 2 + 2),
+      16
+    );
   }
 
   return bytes;
@@ -813,7 +625,10 @@ async function verifyDiscordRequest(request, body, publicKey) {
     const keyBytes = hexToBytes(publicKey);
     const signatureBytes = hexToBytes(signature);
 
-    if (keyBytes.length !== 32 || signatureBytes.length !== 64) {
+    if (
+      keyBytes.length !== 32 ||
+      signatureBytes.length !== 64
+    ) {
       return false;
     }
 
@@ -831,6 +646,7 @@ async function verifyDiscordRequest(request, body, publicKey) {
       signatureBytes,
       new TextEncoder().encode(timestamp + body)
     );
+
   } catch (error) {
     console.error("Signature verification error:", error);
     return false;
@@ -842,45 +658,35 @@ async function verifyDiscordRequest(request, body, publicKey) {
 // ==========================================
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
-    if (request.method === "GET" && url.pathname === "/health") {
+    // HEALTH CHECK
+
+    if (
+      request.method === "GET" &&
+      url.pathname === "/health"
+    ) {
       return Response.json({
         status: "online",
         message: "TokenBot database is ready!"
       });
     }
 
-    if (request.method === "GET" && url.pathname === "/roblox/start") {
-      try {
-        return await robloxStart(request, env);
-      } catch (error) {
-        console.error("Roblox start error:", error);
-        return new Response("Could not start Roblox authorization.", {
-          status: 500
-        });
-      }
-    }
-
-    if (request.method === "GET" && url.pathname === "/roblox/callback") {
-      try {
-        return await robloxCallback(request, env);
-      } catch (error) {
-        console.error("Roblox callback error:", error);
-        return new Response("Roblox authorization failed.", {
-          status: 500
-        });
-      }
-    }
-
     // COMMAND REGISTRATION
-    if (request.method === "POST" && url.pathname === "/register") {
+
+    if (
+      request.method === "POST" &&
+      url.pathname === "/register"
+    ) {
       if (
         !env.SETUP_SECRET ||
-        request.headers.get("Authorization") !== `Bearer ${env.SETUP_SECRET}`
+        request.headers.get("Authorization") !==
+          `Bearer ${env.SETUP_SECRET}`
       ) {
-        return new Response("Unauthorized", { status: 401 });
+        return new Response("Unauthorized", {
+          status: 401
+        });
       }
 
       if (
@@ -906,14 +712,23 @@ export default {
         }
       );
 
-      return new Response(await response.text(), {
-        status: response.status,
-        headers: { "Content-Type": "application/json" }
-      });
+      return new Response(
+        await response.text(),
+        {
+          status: response.status,
+          headers: {
+            "Content-Type": "application/json"
+          }
+        }
+      );
     }
 
     // DISCORD INTERACTIONS
-    if (request.method === "POST" && url.pathname === "/") {
+
+    if (
+      request.method === "POST" &&
+      url.pathname === "/"
+    ) {
       const body = await request.text();
 
       const valid = await verifyDiscordRequest(
@@ -923,9 +738,10 @@ export default {
       );
 
       if (!valid) {
-        return new Response("Invalid request signature", {
-          status: 401
-        });
+        return new Response(
+          "Invalid request signature",
+          { status: 401 }
+        );
       }
 
       let interaction;
@@ -933,28 +749,47 @@ export default {
       try {
         interaction = JSON.parse(body);
       } catch {
-        return new Response("Invalid JSON", { status: 400 });
+        return new Response(
+          "Invalid JSON",
+          { status: 400 }
+        );
       }
+
+      // DISCORD PING
 
       if (interaction.type === 1) {
         return new Response('{"type":1}', {
           status: 200,
-          headers: { "Content-Type": "application/json" }
+          headers: {
+            "Content-Type": "application/json"
+          }
         });
       }
 
+      // SLASH COMMANDS
+
       if (interaction.type === 2) {
         try {
-          return await handleCommand(interaction, env);
+          return await handleCommand(
+            interaction,
+            env,
+            ctx
+          );
         } catch (error) {
           console.error("Command error:", error);
-          return reply("Something went wrong. Please try again.", true);
+
+          return reply(
+            "Something went wrong. Please try again.",
+            true
+          );
         }
       }
 
       return reply("Unsupported interaction.", true);
     }
 
-    return new Response("Not found", { status: 404 });
+    return new Response("Not found", {
+      status: 404
+    });
   }
 };
