@@ -1,320 +1,345 @@
 
-import { DurableObject } from "cloudflare:workers";
+const DISCORD_API = "https://discord.com/api/v10";
 
-// ==========================================
-// TOKEN DATABASE
-// ==========================================
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json" }
+  });
+}
 
-export class TokenDatabase extends DurableObject {
+function getDB(env) {
+  const id = env.TOKEN_DB.idFromName("tokenbot-main");
+  return env.TOKEN_DB.get(id);
+}
+
+async function db(env, action, data = {}) {
+  const response = await getDB(env).fetch("https://database.internal/", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action, ...data })
+  });
+
+  return response.json();
+}
+
+// ------------------------------------
+// DURABLE OBJECT DATABASE
+// ------------------------------------
+
+export class TokenDatabase {
   constructor(ctx, env) {
-    super(ctx, env);
+    this.ctx = ctx;
+    this.env = env;
 
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS users (
         discord_id TEXT PRIMARY KEY,
         balance INTEGER NOT NULL DEFAULT 50,
-        roblox_id TEXT,
-        roblox_username TEXT
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS platform_usernames (
+        discord_id TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        username TEXT NOT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (discord_id, platform)
       );
 
       CREATE TABLE IF NOT EXISTS youtube_rewards (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         discord_id TEXT NOT NULL,
-        channel_id TEXT NOT NULL,
-        claimed INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (discord_id, channel_id)
+        video_id TEXT,
+        reward INTEGER DEFAULT 0,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
       );
 
       CREATE TABLE IF NOT EXISTS transactions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        discord_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        actor_id TEXT,
+        type TEXT NOT NULL,
         amount INTEGER NOT NULL,
-        action TEXT NOT NULL,
-        moderator_id TEXT,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        balance_after INTEGER NOT NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
       );
     `);
   }
 
+  rows(query, ...params) {
+    return Array.from(
+      this.ctx.storage.sql.exec(query, ...params)
+    );
+  }
+
+  ensureUser(userId) {
+    this.ctx.storage.sql.exec(
+      "INSERT OR IGNORE INTO users (discord_id, balance) VALUES (?, 50)",
+      userId
+    );
+  }
+
+  getUser(userId) {
+    this.ensureUser(userId);
+
+    return this.rows(
+      "SELECT * FROM users WHERE discord_id = ?",
+      userId
+    )[0];
+  }
+
   async fetch(request) {
     try {
-      const { action, ...data } = await request.json();
-      const sql = this.ctx.storage.sql;
-
-      const account = (id) => {
-        sql.exec(
-          "INSERT OR IGNORE INTO users (discord_id) VALUES (?)",
-          String(id)
-        );
-      };
-
-      const balance = (id) => {
-        account(id);
-        return sql.exec(
-          "SELECT balance FROM users WHERE discord_id = ?",
-          String(id)
-        ).one().balance;
-      };
+      const body = await request.json();
+      const { action } = body;
 
       if (action === "balance") {
-        return Response.json({
-          balance: balance(data.user)
+        const user = this.getUser(body.userId);
+
+        return json({
+          ok: true,
+          balance: user.balance
         });
       }
 
-      if (action === "give" || action === "take") {
-        const current = balance(data.user);
+      if (action === "give" || action === "take" || action === "reset") {
+        const userId = body.userId;
+        const actorId = body.actorId;
+        const amount = Number(body.amount || 0);
 
-        if (action === "take" && current < data.amount) {
-          return Response.json({
-            error: "INSUFFICIENT"
-          });
+        this.ensureUser(userId);
+
+        const user = this.getUser(userId);
+        let newBalance = user.balance;
+        let transactionAmount = 0;
+
+        if (action === "give") {
+          if (!Number.isSafeInteger(amount) || amount <= 0) {
+            return json({ ok: false, error: "Invalid amount." });
+          }
+
+          newBalance += amount;
+          transactionAmount = amount;
         }
 
-        const operation = action === "give" ? "+" : "-";
+        if (action === "take") {
+          if (!Number.isSafeInteger(amount) || amount <= 0) {
+            return json({ ok: false, error: "Invalid amount." });
+          }
 
-        sql.exec(
-          `UPDATE users SET balance = balance ${operation} ? WHERE discord_id = ?`,
-          data.amount,
-          String(data.user)
+          if (user.balance < amount) {
+            return json({ ok: false, error: "Insufficient balance." });
+          }
+
+          newBalance -= amount;
+          transactionAmount = amount;
+        }
+
+        if (action === "reset") {
+          newBalance = 50;
+          transactionAmount = newBalance - user.balance;
+        }
+
+        this.ctx.storage.sql.exec(
+          "UPDATE users SET balance = ? WHERE discord_id = ?",
+          newBalance,
+          userId
         );
 
-        sql.exec(`
-          INSERT INTO transactions
-          (discord_id, amount, action, moderator_id)
-          VALUES (?, ?, ?, ?)
-        `,
-          String(data.user),
-          action === "give" ? data.amount : -data.amount,
+        this.ctx.storage.sql.exec(
+          `INSERT INTO transactions
+           (user_id, actor_id, type, amount, balance_after)
+           VALUES (?, ?, ?, ?, ?)`,
+          userId,
+          actorId,
           action,
-          String(data.moderator)
+          transactionAmount,
+          newBalance
         );
 
-        return Response.json({
-          balance: balance(data.user)
+        return json({
+          ok: true,
+          balance: newBalance
         });
       }
 
-      if (action === "reset") {
-        const old = balance(data.user);
+      if (action === "get_username") {
+        const result = this.rows(
+          `SELECT username FROM platform_usernames
+           WHERE discord_id = ? AND platform = ?`,
+          body.userId,
+          body.platform
+        )[0];
 
-        sql.exec(
-          "UPDATE users SET balance = 50 WHERE discord_id = ?",
-          String(data.user)
-        );
-
-        sql.exec(`
-          INSERT INTO transactions
-          (discord_id, amount, action, moderator_id)
-          VALUES (?, ?, 'reset', ?)
-        `,
-          String(data.user),
-          50 - old,
-          String(data.moderator)
-        );
-
-        return Response.json({
-          oldBalance: old,
-          balance: 50
+        return json({
+          ok: true,
+          username: result?.username || null
         });
       }
 
-      if (action === "roblox") {
-        const row = sql.exec(
-          "SELECT roblox_id, roblox_username FROM users WHERE discord_id = ?",
-          String(data.user)
-        ).toArray()[0];
+      if (action === "set_username") {
+        this.ensureUser(body.userId);
 
-        return Response.json({
-          id: row?.roblox_id ?? null,
-          username: row?.roblox_username ?? null
-        });
+        this.ctx.storage.sql.exec(
+          `INSERT INTO platform_usernames
+           (discord_id, platform, username, updated_at)
+           VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+           ON CONFLICT(discord_id, platform)
+           DO UPDATE SET
+             username = excluded.username,
+             updated_at = CURRENT_TIMESTAMP`,
+          body.userId,
+          body.platform,
+          body.username
+        );
+
+        return json({ ok: true });
       }
 
-      if (action === "register_roblox") {
-        account(data.discord_id);
+      if (action === "remove_username") {
+        const existing = this.rows(
+          `SELECT username FROM platform_usernames
+           WHERE discord_id = ? AND platform = ?`,
+          body.userId,
+          body.platform
+        )[0];
 
-        const existing = sql.exec(
-          "SELECT discord_id FROM users WHERE roblox_id = ?",
-          String(data.roblox_id)
-        ).toArray()[0];
-
-        if (
-          existing &&
-          existing.discord_id !== String(data.discord_id)
-        ) {
-          return Response.json({
-            error: "ALREADY_LINKED"
+        if (!existing) {
+          return json({
+            ok: false,
+            error: "You haven't registered that platform."
           });
         }
 
-        sql.exec(`
-          UPDATE users
-          SET roblox_id = ?, roblox_username = ?
-          WHERE discord_id = ?
-        `,
-          String(data.roblox_id),
-          String(data.roblox_username),
-          String(data.discord_id)
+        this.ctx.storage.sql.exec(
+          `DELETE FROM platform_usernames
+           WHERE discord_id = ? AND platform = ?`,
+          body.userId,
+          body.platform
         );
 
-        return Response.json({
-          success: true,
-          username: data.roblox_username,
-          id: data.roblox_id
-        });
+        return json({ ok: true });
       }
 
-      return Response.json({
-        error: "Unknown database action"
-      }, { status: 400 });
+      return json({
+        ok: false,
+        error: "Unknown database action."
+      }, 400);
 
     } catch (error) {
-      console.error("Database error:", error);
-
-      return Response.json({
-        error: "Database error"
-      }, { status: 500 });
+      return json({
+        ok: false,
+        error: error.message
+      }, 500);
     }
   }
 }
 
-// ==========================================
-// DISCORD COMMANDS
-// ==========================================
+// ------------------------------------
+// DISCORD SIGNATURE VERIFICATION
+// ------------------------------------
 
-const USER = {
-  type: 6,
-  name: "user",
-  description: "Select a Discord user",
-  required: true
-};
+function hexToBytes(hex) {
+  const bytes = new Uint8Array(hex.length / 2);
 
-const AMOUNT = {
-  type: 4,
-  name: "amount",
-  description: "Amount of tokens",
-  required: true,
-  min_value: 1,
-  max_value: 2147483647
-};
-
-const ROBLOX_USERNAME = {
-  type: 3,
-  name: "username",
-  description: "Your Roblox username",
-  required: true,
-  min_length: 3,
-  max_length: 20
-};
-
-const COMMANDS = [
-  { name: "ping", description: "Check if TokenBot is online" },
-  { name: "tokenbalance", description: "Check your token balance" },
-  { name: "tokenbal", description: "Check your token balance" },
-  { name: "tb", description: "Check your token balance" },
-
-  { name: "give", description: "Give tokens to a user", options: [USER, AMOUNT] },
-  { name: "take", description: "Take tokens from a user", options: [USER, AMOUNT] },
-  { name: "reset", description: "Reset a user's balance to 50", options: [USER] },
-
-  { name: "tokenbalspect", description: "View a user's token balance", options: [USER] },
-  { name: "tokenbalancespectation", description: "View a user's token balance", options: [USER] },
-  { name: "tbs", description: "View a user's token balance", options: [USER] },
-
-  {
-    name: "requestbuy",
-    description: "Request to buy a Roblox item",
-    options: [{
-      type: 3,
-      name: "item",
-      description: "Exact item name",
-      required: true
-    }]
-  },
-
-  {
-    name: "robloxregister",
-    description: "Register your Roblox username",
-    options: [ROBLOX_USERNAME]
-  },
-
-  {
-    name: "rblxreg",
-    description: "Register your Roblox username",
-    options: [ROBLOX_USERNAME]
-  },
-
-  {
-    name: "youtubeverify",
-    description: "Verify your YouTube subscriptions"
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   }
-];
 
-// ==========================================
-// RESPONSE HELPERS
-// ==========================================
+  return bytes;
+}
 
-function reply(content, ephemeral = false) {
-  return Response.json({
+async function verifyDiscordRequest(request, body, publicKey) {
+  try {
+    const signature = request.headers.get("X-Signature-Ed25519");
+    const timestamp = request.headers.get("X-Signature-Timestamp");
+
+    if (!signature || !timestamp || !publicKey) {
+      return false;
+    }
+
+    const key = await crypto.subtle.importKey(
+      "raw",
+      hexToBytes(publicKey),
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+
+    return await crypto.subtle.verify(
+      "Ed25519",
+      key,
+      hexToBytes(signature),
+      new TextEncoder().encode(timestamp + body)
+    );
+  } catch {
+    return false;
+  }
+}
+
+// ------------------------------------
+// DISCORD RESPONSE HELPERS
+// ------------------------------------
+
+function reply(content, ephemeral = true) {
+  return {
     type: 4,
     data: {
       content,
       ...(ephemeral ? { flags: 64 } : {})
     }
-  });
+  };
 }
 
-function getOption(options, name) {
-  return options?.find(option => option.name === name)?.value;
+function getOption(interaction, name) {
+  return interaction.data.options?.find(
+    option => option.name === name
+  )?.value;
 }
 
-function isModerator(interaction, env) {
-  return Boolean(
-    env.TOKEN_HANDLER_ROLE_ID &&
-    (interaction.member?.roles ?? []).includes(
-      env.TOKEN_HANDLER_ROLE_ID
-    )
-  );
+function getActor(interaction) {
+  return interaction.member?.user || interaction.user;
 }
 
-async function database(env, action, data = {}) {
-  const id = env.TOKEN_DB.idFromName("tokenbot-main");
-  const stub = env.TOKEN_DB.get(id);
-
-  const response = await stub.fetch(
-    "https://database.internal/",
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({ action, ...data })
-    }
-  );
-
-  if (!response.ok) {
-    throw new Error("Database request failed");
-  }
-
-  return response.json();
+function getDisplayName(interaction, user) {
+  return interaction.member?.nick ||
+    user.global_name ||
+    user.username;
 }
 
-// ==========================================
+function hasPermission(interaction, env) {
+  const user = getActor(interaction);
+  const roles = interaction.member?.roles || [];
+
+  return user.id === env.OWNER_ID ||
+    roles.includes(env.TOKEN_HANDLER_ROLE_ID);
+}
+
+function cleanPlatform(value) {
+  return String(value || "").trim().toLowerCase();
+}
+
+function validPlatform(value) {
+  return /^[a-z0-9._-]{1,32}$/.test(value);
+}
+
+// ------------------------------------
 // OWNER DM
-// ==========================================
+// ------------------------------------
 
 async function sendOwnerDM(env, message) {
-  if (!env.DISCORD_BOT_TOKEN || !env.OWNER_ID) {
-    throw new Error("Owner DM settings missing");
+  if (!env.OWNER_ID || !env.DISCORD_BOT_TOKEN) {
+    throw new Error("Owner ID or bot token is missing.");
   }
 
   const headers = {
-    Authorization: `Bot ${env.DISCORD_BOT_TOKEN}`,
+    "Authorization": `Bot ${env.DISCORD_BOT_TOKEN}`,
     "Content-Type": "application/json"
   };
 
-  const channelResponse = await fetch(
-    "https://discord.com/api/v10/users/@me/channels",
+  const dmResponse = await fetch(
+    `${DISCORD_API}/users/@me/channels`,
     {
       method: "POST",
       headers,
@@ -324,485 +349,524 @@ async function sendOwnerDM(env, message) {
     }
   );
 
-  if (!channelResponse.ok) {
-    throw new Error("Could not create owner DM");
+  const dm = await dmResponse.json();
+
+  if (!dmResponse.ok) {
+    throw new Error("Couldn't open the owner's DM.");
   }
 
-  const channel = await channelResponse.json();
-
   const messageResponse = await fetch(
-    `https://discord.com/api/v10/channels/${channel.id}/messages`,
+    `${DISCORD_API}/channels/${dm.id}/messages`,
     {
       method: "POST",
       headers,
-      body: JSON.stringify({
-        content: message
-      })
+      body: JSON.stringify({ content: message })
     }
   );
 
   if (!messageResponse.ok) {
-    throw new Error("Could not send owner DM");
+    throw new Error("Couldn't send the buy request DM.");
   }
 }
 
-// ==========================================
-// ROBLOX USERNAME LOOKUP
-// ==========================================
+// ------------------------------------
+// SLASH COMMAND DEFINITIONS
+// ------------------------------------
 
-async function lookupRobloxUsername(username) {
+const STRING = 3;
+const USER = 6;
+const INTEGER = 4;
+
+function stringOption(name, description, required = true) {
+  return {
+    type: STRING,
+    name,
+    description,
+    required
+  };
+}
+
+function userOption(name = "user") {
+  return {
+    type: USER,
+    name,
+    description: "Select a Discord user",
+    required: true
+  };
+}
+
+function integerOption(name = "amount") {
+  return {
+    type: INTEGER,
+    name,
+    description: "Enter an amount",
+    required: true,
+    min_value: 1
+  };
+}
+
+const commands = [
+  {
+    name: "ping",
+    description: "Check if TokenBot is online"
+  },
+
+  ...["tokenbalance", "tokenbal", "tb"].map(name => ({
+    name,
+    description: "Check your token balance"
+  })),
+
+  ...["tokenbalspect", "tokenbalancespectation", "tbs"].map(name => ({
+    name,
+    description: "Check another user's token balance",
+    options: [userOption()]
+  })),
+
+  {
+    name: "give",
+    description: "Give tokens to a user",
+    options: [userOption(), integerOption()]
+  },
+
+  {
+    name: "take",
+    description: "Take tokens from a user",
+    options: [userOption(), integerOption()]
+  },
+
+  {
+    name: "reset",
+    description: "Reset a user's balance to 50 tokens",
+    options: [userOption()]
+  },
+
+  {
+    name: "register",
+    description: "Register your main gaming username",
+    options: [
+      stringOption("platform", "Gaming platform, e.g. roblox"),
+      stringOption("username", "Your username on that platform")
+    ]
+  },
+
+  {
+    name: "reg",
+    description: "Register your main gaming username",
+    options: [
+      stringOption("platform", "Gaming platform, e.g. roblox"),
+      stringOption("username", "Your username on that platform")
+    ]
+  },
+
+  {
+    name: "unregister",
+    description: "Unregister a gaming platform username",
+    options: [
+      stringOption("platform", "Platform to unregister")
+    ]
+  },
+
+  {
+    name: "unreg",
+    description: "Unregister a gaming platform username",
+    options: [
+      stringOption("platform", "Platform to unregister")
+    ]
+  },
+
+  {
+    name: "reregister",
+    description: "Update an existing platform username",
+    options: [
+      stringOption("platform", "Gaming platform"),
+      stringOption("username", "Your new username")
+    ]
+  },
+
+  {
+    name: "rereg",
+    description: "Update an existing platform username",
+    options: [
+      stringOption("platform", "Gaming platform"),
+      stringOption("username", "Your new username")
+    ]
+  },
+
+  {
+    name: "requestbuy",
+    description: "Send a purchase request to the bot owner",
+    options: [
+      stringOption("platform", "Game platform, e.g. roblox"),
+      stringOption("game", "Game name, e.g. doors"),
+      stringOption("item", "What you want to buy"),
+      stringOption("username", "Username, or *platform for your registered username")
+    ]
+  },
+
+  {
+    name: "youtubeverify",
+    description: "YouTube verification (not configured yet)"
+  }
+];
+
+// ------------------------------------
+// COMMAND REGISTRATION
+// ------------------------------------
+
+async function registerCommands(env) {
   const response = await fetch(
-    "https://users.roblox.com/v1/usernames/users",
+    `${DISCORD_API}/applications/${env.DISCORD_APPLICATION_ID}/guilds/${env.GUILD_ID}/commands`,
     {
-      method: "POST",
+      method: "PUT",
       headers: {
+        "Authorization": `Bot ${env.DISCORD_BOT_TOKEN}`,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify({
-        usernames: [username],
-        excludeBannedUsers: false
-      })
+      body: JSON.stringify(commands)
     }
   );
-
-  if (!response.ok) {
-    throw new Error("Roblox API unavailable");
-  }
 
   const result = await response.json();
 
-  if (!result.data || result.data.length === 0) {
-    return null;
-  }
-
-  return result.data[0];
-}
-
-// ==========================================
-// INTERACTION FOLLOW-UP
-// ==========================================
-
-async function editInteractionResponse(env, interaction, content) {
-  const response = await fetch(
-    `https://discord.com/api/v10/webhooks/${env.DISCORD_APPLICATION_ID}/${interaction.token}/messages/@original`,
-    {
-      method: "PATCH",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({ content })
-    }
-  );
-
   if (!response.ok) {
-    console.error(
-      "Discord follow-up failed:",
-      await response.text()
-    );
+    throw new Error(JSON.stringify(result));
   }
+
+  return result;
 }
 
-// ==========================================
-// ROBLOX REGISTRATION
-// ==========================================
-
-async function processRobloxRegistration(
-  interaction,
-  env,
-  username
-) {
-  try {
-    const robloxUser = await lookupRobloxUsername(username);
-
-    if (!robloxUser) {
-      await editInteractionResponse(
-        env,
-        interaction,
-        `Roblox username **${username}** was not found. Check the spelling and try again.`
-      );
-      return;
-    }
-
-    const discordId =
-      interaction.member?.user?.id ??
-      interaction.user?.id;
-
-    const result = await database(
-      env,
-      "register_roblox",
-      {
-        discord_id: discordId,
-        roblox_id: robloxUser.id,
-        roblox_username: robloxUser.name
-      }
-    );
-
-    if (result.error === "ALREADY_LINKED") {
-      await editInteractionResponse(
-        env,
-        interaction,
-        "That Roblox account is already registered to another Discord account."
-      );
-      return;
-    }
-
-    await editInteractionResponse(
-      env,
-      interaction,
-      `Roblox registration successful!\n\nUsername: **${robloxUser.name}**\nRoblox User ID: **${robloxUser.id}**`
-    );
-
-  } catch (error) {
-    console.error("Roblox registration error:", error);
-
-    await editInteractionResponse(
-      env,
-      interaction,
-      "Could not register your Roblox account. Please try again."
-    );
-  }
-}
-
-// ==========================================
+// ------------------------------------
 // COMMAND HANDLER
-// ==========================================
+// ------------------------------------
 
-async function handleCommand(interaction, env, ctx) {
-  const name = interaction.data.name;
-  const options = interaction.data.options ?? [];
-
-  const userId =
-    interaction.member?.user?.id ??
-    interaction.user?.id;
-
-  const discordUsername =
-    interaction.member?.user?.global_name ??
-    interaction.user?.global_name ??
-    interaction.member?.user?.username ??
-    interaction.user?.username ??
-    "Unknown user";
-
-  const target = getOption(options, "user");
-  const amount = getOption(options, "amount");
+async function handleCommand(interaction, env) {
+  const command = interaction.data.name;
+  const actor = getActor(interaction);
+  const actorId = actor.id;
 
   // PING
 
-  if (name === "ping") {
-    return reply("Pong! TokenBot is online!");
+  if (command === "ping") {
+    return reply("Pong! TokenBot is online.");
   }
 
-  // BALANCE
+  // TOKEN BALANCE
 
-  if (["tb", "tokenbal", "tokenbalance"].includes(name)) {
-    const result = await database(env, "balance", {
-      user: userId
+  if (["tokenbalance", "tokenbal", "tb"].includes(command)) {
+    const result = await db(env, "balance", {
+      userId: actorId
     });
 
     return reply(
-      `You have **${result.balance.toLocaleString()} tokens**!`
+      `You have **${result.balance.toLocaleString()} Token(s)!**`
     );
   }
 
-  // MODERATOR COMMANDS
+  // OTHER USER'S BALANCE
 
-  const moderatorCommands = [
-    "give",
-    "take",
-    "reset",
-    "tbs",
-    "tokenbalspect",
-    "tokenbalancespectation"
-  ];
+  if (["tokenbalspect", "tokenbalancespectation", "tbs"].includes(command)) {
+    const target = getOption(interaction, "user");
 
-  if (moderatorCommands.includes(name)) {
-    if (!isModerator(interaction, env)) {
+    const result = await db(env, "balance", {
+      userId: target
+    });
+
+    return reply(
+      `<@${target}> has **${result.balance.toLocaleString()} Token(s)!**`
+    );
+  }
+
+  // GIVE / TAKE / RESET
+
+  if (["give", "take", "reset"].includes(command)) {
+    if (!hasPermission(interaction, env)) {
+      return reply("You don't have permission to use this command.");
+    }
+
+    const target = getOption(interaction, "user");
+    const amount = getOption(interaction, "amount");
+
+    const result = await db(env, command, {
+      userId: target,
+      actorId,
+      amount
+    });
+
+    if (!result.ok) {
+      return reply(result.error || "Something went wrong.");
+    }
+
+    if (command === "give") {
       return reply(
-        "You need the Token Handler role to use this command.",
-        true
+        `Successfully gave **${amount.toLocaleString()} Token(s)** to <@${target}>. New balance: **${result.balance.toLocaleString()}**.`
       );
     }
 
-    if ([
-      "tbs",
-      "tokenbalspect",
-      "tokenbalancespectation"
-    ].includes(name)) {
-      const result = await database(env, "balance", {
-        user: target
-      });
-
+    if (command === "take") {
       return reply(
-        `<@${target}> has **${result.balance.toLocaleString()} tokens**.`
+        `Successfully took **${amount.toLocaleString()} Token(s)** from <@${target}>. New balance: **${result.balance.toLocaleString()}**.`
       );
     }
 
-    if (name === "give" || name === "take") {
-      const result = await database(env, name, {
-        user: target,
-        amount,
-        moderator: userId
+    return reply(
+      `Successfully reset <@${target}>'s balance to **50 Token(s)**.`
+    );
+  }
+
+  // REGISTER / REG
+
+  if (["register", "reg"].includes(command)) {
+    const platform = cleanPlatform(
+      getOption(interaction, "platform")
+    );
+
+    const username = String(
+      getOption(interaction, "username") || ""
+    ).trim();
+
+    if (!validPlatform(platform)) {
+      return reply("Invalid platform name.");
+    }
+
+    if (!username || username.length > 100) {
+      return reply("Please enter a valid username (maximum 100 characters).");
+    }
+
+    const existing = await db(env, "get_username", {
+      userId: actorId,
+      platform
+    });
+
+    if (existing.username) {
+      return reply(
+        `You already registered **${platform}** as **${existing.username}**. Use \`/reregister\` to change it.`
+      );
+    }
+
+    await db(env, "set_username", {
+      userId: actorId,
+      platform,
+      username
+    });
+
+    return reply(
+      `Successfully registered your **${platform}** username as **${username}**!`
+    );
+  }
+
+  // UNREGISTER / UNREG
+
+  if (["unregister", "unreg"].includes(command)) {
+    const platform = cleanPlatform(
+      getOption(interaction, "platform")
+    );
+
+    if (!validPlatform(platform)) {
+      return reply("Invalid platform name.");
+    }
+
+    const result = await db(env, "remove_username", {
+      userId: actorId,
+      platform
+    });
+
+    if (!result.ok) {
+      return reply(result.error);
+    }
+
+    return reply(
+      `Successfully unregistered your **${platform}** username.`
+    );
+  }
+
+  // REREGISTER / REREG
+
+  if (["reregister", "rereg"].includes(command)) {
+    const platform = cleanPlatform(
+      getOption(interaction, "platform")
+    );
+
+    const username = String(
+      getOption(interaction, "username") || ""
+    ).trim();
+
+    if (!validPlatform(platform)) {
+      return reply("Invalid platform name.");
+    }
+
+    if (!username || username.length > 100) {
+      return reply("Please enter a valid username (maximum 100 characters).");
+    }
+
+    const existing = await db(env, "get_username", {
+      userId: actorId,
+      platform
+    });
+
+    if (!existing.username) {
+      return reply(
+        `You haven't registered **${platform}** yet. Use \`/register\` first.`
+      );
+    }
+
+    await db(env, "set_username", {
+      userId: actorId,
+      platform,
+      username
+    });
+
+    return reply(
+      `Successfully updated your **${platform}** username to **${username}**!`
+    );
+  }
+
+  // REQUEST BUY
+
+  if (command === "requestbuy") {
+    const platform = cleanPlatform(
+      getOption(interaction, "platform")
+    );
+
+    const game = String(
+      getOption(interaction, "game") || ""
+    ).trim();
+
+    const item = String(
+      getOption(interaction, "item") || ""
+    ).trim();
+
+    const usernameInput = String(
+      getOption(interaction, "username") || ""
+    ).trim();
+
+    if (!validPlatform(platform)) {
+      return reply("Invalid platform name.");
+    }
+
+    if (!game || !item || !usernameInput) {
+      return reply("Please fill in all four fields.");
+    }
+
+    let resolvedUsername = usernameInput;
+
+    // *platform means use a saved username
+
+    if (usernameInput.startsWith("*")) {
+      const requestedPlatform = cleanPlatform(
+        usernameInput.slice(1)
+      );
+
+      if (!validPlatform(requestedPlatform)) {
+        return reply("Invalid registered platform reference.");
+      }
+
+      const registered = await db(env, "get_username", {
+        userId: actorId,
+        platform: requestedPlatform
       });
 
-      if (result.error === "INSUFFICIENT") {
+      if (!registered.username) {
         return reply(
-          "That user does not have enough tokens.",
-          true
+          `You haven't registered a **${requestedPlatform}** username. Use \`/register\` first.`
         );
       }
 
-      const verb = name === "give" ? "Gave" : "Took";
-
-      return reply(
-        `${verb} **${amount.toLocaleString()} tokens** ` +
-        `${name === "give" ? "to" : "from"} <@${target}>.\n` +
-        `Their new balance is **${result.balance.toLocaleString()} tokens**.`
-      );
+      resolvedUsername = registered.username;
     }
 
-    if (name === "reset") {
-      const result = await database(env, "reset", {
-        user: target,
-        moderator: userId
-      });
+    const account = await db(env, "balance", {
+      userId: actorId
+    });
 
-      return reply(
-        `Reset <@${target}>'s balance.\n` +
-        `Previous balance: **${result.oldBalance.toLocaleString()} tokens**\n` +
-        `New balance: **50 tokens**.`
-      );
-    }
-  }
-
-  // ROBLOX REGISTRATION
-
-  if (
-    name === "robloxregister" ||
-    name === "rblxreg"
-  ) {
-    const username = getOption(
-      options,
-      "username"
-    )?.trim();
-
-    if (!username || !/^[a-zA-Z0-9_]{3,20}$/.test(username)) {
-      return reply(
-        "Enter a valid Roblox username.",
-        true
-      );
-    }
-
-    ctx.waitUntil(
-      processRobloxRegistration(
-        interaction,
-        env,
-        username
-      )
+    const discordDisplayName = getDisplayName(
+      interaction,
+      actor
     );
 
-    return Response.json({
-      type: 5,
-      data: {
-        flags: 64
-      }
-    });
-  }
+    const discordUsername = `@${actor.username}`;
 
-  // PURCHASE REQUEST
-
-  if (name === "requestbuy") {
-    const roblox = await database(env, "roblox", {
-      user: userId
-    });
-
-    if (!roblox.username) {
-      return reply(
-        "You must register your Roblox account first using /robloxregister.",
-        true
-      );
-    }
-
-    const item = getOption(options, "item");
-
-    const account = await database(env, "balance", {
-      user: userId
-    });
-
-    await sendOwnerDM(
-      env,
-      `\`\`\`
-Buy Request
-${discordUsername} (<@${userId}>) Wants to buy ${item}!
+    const message =
+`Buy Request
+${discordDisplayName} (${discordUsername}) Wants to buy ${item}!
 He/She has ${account.balance.toLocaleString()} Token(s)!
-\`\`\``
-    );
+Platform: ${platform}
+Game: ${game}
+His/Her ${platform} username is ${resolvedUsername}`;
 
-    return reply(
-      "Your purchase request has been sent!"
-    );
-  }
-
-  // YOUTUBE PLACEHOLDER
-
-  if (name === "youtubeverify") {
-    return reply(
-      "YouTube verification is not configured yet.",
-      true
-    );
-  }
-
-  return reply("Unknown command.", true);
-}
-
-// ==========================================
-// DISCORD SIGNATURE VERIFICATION
-// ==========================================
-
-function hexToBytes(hex) {
-  if (
-    typeof hex !== "string" ||
-    hex.length === 0 ||
-    hex.length % 2 !== 0 ||
-    !/^[0-9a-f]+$/i.test(hex)
-  ) {
-    throw new Error("Invalid hexadecimal value");
-  }
-
-  const bytes = new Uint8Array(hex.length / 2);
-
-  for (let i = 0; i < bytes.length; i++) {
-    bytes[i] = parseInt(
-      hex.slice(i * 2, i * 2 + 2),
-      16
-    );
-  }
-
-  return bytes;
-}
-
-async function verifyDiscordRequest(
-  request,
-  body,
-  publicKey
-) {
-  try {
-    const signature = request.headers.get(
-      "X-Signature-Ed25519"
-    );
-
-    const timestamp = request.headers.get(
-      "X-Signature-Timestamp"
-    );
-
-    if (!signature || !timestamp || !publicKey) {
-      return false;
+    try {
+      await sendOwnerDM(env, message);
+    } catch (error) {
+      return reply(
+        "Your buy request couldn't be sent. Please try again later."
+      );
     }
 
-    const keyBytes = hexToBytes(publicKey);
-    const signatureBytes = hexToBytes(signature);
-
-    if (
-      keyBytes.length !== 32 ||
-      signatureBytes.length !== 64
-    ) {
-      return false;
-    }
-
-    const key = await crypto.subtle.importKey(
-      "raw",
-      keyBytes,
-      { name: "Ed25519" },
-      false,
-      ["verify"]
+    return reply(
+      "Your buy request has been successfully sent to the owner!"
     );
-
-    return await crypto.subtle.verify(
-      { name: "Ed25519" },
-      key,
-      signatureBytes,
-      new TextEncoder().encode(timestamp + body)
-    );
-
-  } catch (error) {
-    console.error("Signature verification error:", error);
-    return false;
   }
+
+  // YOUTUBE VERIFY
+
+  if (command === "youtubeverify") {
+    return reply(
+      "YouTube verification isn't configured yet."
+    );
+  }
+
+  return reply("Unknown command.");
 }
 
-// ==========================================
+// ------------------------------------
 // MAIN WORKER
-// ==========================================
+// ------------------------------------
 
 export default {
-  async fetch(request, env, ctx) {
+  async fetch(request, env) {
     const url = new URL(request.url);
 
     // HEALTH CHECK
 
-    if (
-      request.method === "GET" &&
-      url.pathname === "/health"
-    ) {
-      return Response.json({
+    if (url.pathname === "/health") {
+      return json({
         status: "online",
         message: "TokenBot database is ready!"
       });
     }
 
-    // REGISTER SLASH COMMANDS
+    // REGISTER DISCORD SLASH COMMANDS
 
-    if (
-      request.method === "POST" &&
-      url.pathname === "/register"
-    ) {
+    if (url.pathname === "/register" && request.method === "POST") {
+      const authorization = request.headers.get("Authorization");
+
       if (
         !env.SETUP_SECRET ||
-        request.headers.get("Authorization") !==
-          `Bearer ${env.SETUP_SECRET}`
+        authorization !== `Bearer ${env.SETUP_SECRET}`
       ) {
-        return new Response("Unauthorized", {
-          status: 401
+        return json({
+          error: "Unauthorized"
+        }, 401);
+      }
+
+      try {
+        const result = await registerCommands(env);
+
+        return json({
+          status: "success",
+          registered: result.length,
+          commands: result.map(command => command.name)
         });
+      } catch (error) {
+        return json({
+          status: "error",
+          message: error.message
+        }, 500);
       }
-
-      if (
-        !env.DISCORD_APPLICATION_ID ||
-        !env.DISCORD_BOT_TOKEN ||
-        !env.GUILD_ID
-      ) {
-        return Response.json({
-          error: "Missing Discord registration settings"
-        }, { status: 500 });
-      }
-
-      const response = await fetch(
-        `https://discord.com/api/v10/applications/${env.DISCORD_APPLICATION_ID}/guilds/${env.GUILD_ID}/commands`,
-        {
-          method: "PUT",
-          headers: {
-            Authorization: `Bot ${env.DISCORD_BOT_TOKEN}`,
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify(COMMANDS)
-        }
-      );
-
-      return new Response(
-        await response.text(),
-        {
-          status: response.status,
-          headers: {
-            "Content-Type": "application/json"
-          }
-        }
-      );
     }
 
     // DISCORD INTERACTIONS
 
-    if (
-      request.method === "POST" &&
-      url.pathname === "/"
-    ) {
+    if (request.method === "POST" && url.pathname === "/") {
       const body = await request.text();
 
       const valid = await verifyDiscordRequest(
@@ -812,10 +876,9 @@ export default {
       );
 
       if (!valid) {
-        return new Response(
-          "Invalid request signature",
-          { status: 401 }
-        );
+        return new Response("Invalid request signature.", {
+          status: 401
+        });
       }
 
       let interaction;
@@ -823,50 +886,37 @@ export default {
       try {
         interaction = JSON.parse(body);
       } catch {
-        return new Response(
-          "Invalid JSON",
-          { status: 400 }
-        );
-      }
-
-      // DISCORD PING
-
-      if (interaction.type === 1) {
-        return new Response('{"type":1}', {
-          status: 200,
-          headers: {
-            "Content-Type": "application/json"
-          }
+        return new Response("Invalid JSON.", {
+          status: 400
         });
       }
 
-      // SLASH COMMANDS
+      // Discord PING
+
+      if (interaction.type === 1) {
+        return json({ type: 1 });
+      }
+
+      // Slash commands
 
       if (interaction.type === 2) {
         try {
-          return await handleCommand(
+          const response = await handleCommand(
             interaction,
-            env,
-            ctx
+            env
           );
-        } catch (error) {
-          console.error("Command error:", error);
 
-          return reply(
-            "Something went wrong. Please try again.",
-            true
+          return json(response);
+        } catch (error) {
+          return json(
+            reply("An unexpected error occurred. Please try again.")
           );
         }
       }
-
-      return reply(
-        "Unsupported interaction.",
-        true
-      );
     }
 
-    return new Response("Not found", {
-      status: 404
-    });
+    return json({
+      error: "Not found"
+    }, 404);
   }
 };
