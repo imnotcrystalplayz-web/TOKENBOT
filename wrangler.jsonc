@@ -1,9 +1,10 @@
 
 {
-  "$schema": "./node_modules/wrangler/config-schema.json",
+  "$schema": "node_modules/wrangler/config-schema.json",
   "name": "tokenbot",
   "main": "worker.js",
   "compatibility_date": "2026-12-20",
+
   "durable_objects": {
     "bindings": [
       {
@@ -12,10 +13,19 @@
       }
     ]
   },
+
   "migrations": [
     {
       "tag": "v1",
       "new_sqlite_classes": ["TokenDatabase"]
     }
-  ]
+  ],
+
+  "vars": {
+    "DISCORD_PUBLIC_KEY": "fae0e56f7758698524f63796b2e81c09c1ffa3057fcda9b4a85305d973a68ff1",
+    "DISCORD_APPLICATION_ID": "1584205165727055885",
+    "GUILD_ID": "1584210524151873538",
+    "TOKEN_HANDLER_ROLE_ID": "1584211381043855513",
+    "OWNER_ID": "1360517033984262148"
+  }
 }
