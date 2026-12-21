@@ -835,12 +835,14 @@ async function handleCommand(interaction, env) {
     const discordUsername = `@${actor.username}`;
 
     const message =
-`Buy Request
+````
+Buy Request
 ${discordDisplayName} (${discordUsername}) Wants to buy ${item}!
 He/She has ${account.balance.toLocaleString()} Token(s)!
 Platform: ${platform}
 Game: ${game}
-His/Her ${platform} username is ${resolvedUsername}`;
+His/Her ${platform} username is ${resolvedUsername}
+    ````;
 
     try {
       await sendOwnerDM(env, message);
