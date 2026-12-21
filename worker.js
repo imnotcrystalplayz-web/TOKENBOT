@@ -1,6 +1,6 @@
 
 const DISCORD_API = "https://discord.com/api/v10";
-const WORKER_VERSION = "UB-1.0";
+const WORKER_VERSION = "UB-1.1";
 
 const REWARDS = {
   daily: 86400000,
@@ -206,9 +206,10 @@ export class TokenDatabase {
         user_id TEXT,
         discord_id TEXT,
         actor_id TEXT,
-        type TEXT NOT NULL,
-        amount INTEGER NOT NULL,
-        balance_after INTEGER NOT NULL,
+        type TEXT NOT NULL DEFAULT 'legacy',
+        action TEXT NOT NULL DEFAULT 'legacy',
+        amount INTEGER NOT NULL DEFAULT 0,
+        balance_after INTEGER NOT NULL DEFAULT 0,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
       );
 
@@ -256,6 +257,7 @@ export class TokenDatabase {
       discord_id: "TEXT",
       actor_id: "TEXT",
       type: "TEXT NOT NULL DEFAULT 'legacy'",
+      action: "TEXT NOT NULL DEFAULT 'legacy'",
       amount: "INTEGER NOT NULL DEFAULT 0",
       balance_after: "INTEGER NOT NULL DEFAULT 0",
       created_at: "TEXT"
@@ -281,6 +283,10 @@ export class TokenDatabase {
       UPDATE transactions
       SET created_at = CURRENT_TIMESTAMP
       WHERE created_at IS NULL;
+
+      UPDATE transactions
+      SET action = type
+      WHERE action IS NULL OR action = '';
     `);
 
     // --------------------------------
@@ -404,11 +410,12 @@ export class TokenDatabase {
 
         this.ctx.storage.sql.exec(
           `INSERT INTO transactions
-           (user_id, discord_id, actor_id, type, amount, balance_after)
-           VALUES (?, ?, ?, ?, ?, ?)`,
+           (user_id, discord_id, actor_id, type, action, amount, balance_after)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
           userId,
           userId,
           actorId || null,
+          action,
           action,
           transactionAmount,
           newBalance
@@ -440,7 +447,7 @@ export class TokenDatabase {
       }
 
       // --------------------------------
-      // SET DAILY / WEEKLY / MONTHLY / ANNUALLY
+      // SET REWARDS
       // --------------------------------
 
       if (action === "set") {
@@ -698,11 +705,12 @@ export class TokenDatabase {
 
           this.ctx.storage.sql.exec(
             `INSERT INTO transactions
-             (user_id, discord_id, actor_id, type, amount, balance_after)
-             VALUES (?, ?, ?, ?, ?, ?)`,
+             (user_id, discord_id, actor_id, type, action, amount, balance_after)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
             userId,
             userId,
             "Reward System",
+            `${reward}_reward`,
             `${reward}_reward`,
             amount,
             newBalance
@@ -808,7 +816,7 @@ export class TokenDatabase {
       }, 400);
 
     } catch (error) {
-      console.error("[DATABASE ERROR]", error.message);
+      console.error("[DATABASE ERROR]", error.message, error.stack);
 
       return json({
         ok: false,
@@ -1411,9 +1419,6 @@ His/Her ${platform} username is ${resolvedUsername}
         error.stack
       );
 
-      // Keep the pending reservation.
-      // The same idempotency key is reused on retry.
-
       return reply(
         "Your reward could not be confirmed yet. Please try again shortly."
       );
@@ -1491,7 +1496,6 @@ export default {
     }
 
     // DISCORD INTERACTIONS
-    // Use the root URL as the interaction endpoint.
 
     if (request.method === "POST" && url.pathname === "/") {
       const body = await request.text();
