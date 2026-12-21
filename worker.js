@@ -1,6 +1,6 @@
 
 const DISCORD_API = "https://discord.com/api/v10";
-const WORKER_VERSION = "UB-1.1";
+const WORKER_VERSION = "UB-1.2";
 
 const REWARDS = {
   daily: 86400000,
@@ -1032,10 +1032,80 @@ async function registerCommands(env) {
 }
 
 // ------------------------------------
+// BUY REQUEST CARD (COMPONENTS V2)
+// ------------------------------------
+
+function buildBuyRequestCard(data) {
+  const {
+    displayName,
+    discordUsername,
+    item,
+    balance,
+    platform,
+    game,
+    username
+  } = data;
+
+  return {
+    flags: 1 << 15,
+
+    allowed_mentions: {
+      parse: []
+    },
+
+    components: [
+      {
+        type: 17,
+        accent_color: 0x2389E8,
+
+        components: [
+          {
+            type: 10,
+            content: "# Buy Request"
+          },
+          {
+            type: 10,
+            content:
+              `**${displayName}** (${discordUsername}) wants to buy **${item}**!`
+          },
+          {
+            type: 14,
+            divider: true,
+            spacing: 1
+          },
+          {
+            type: 10,
+            content:
+              `**He/She has ${balance.toLocaleString()} Token(s)!**`
+          },
+          {
+            type: 14,
+            divider: true,
+            spacing: 1
+          },
+          {
+            type: 10,
+            content:
+              `**Platform:** ${platform}\n` +
+              `**Game:** ${game}\n` +
+              `**His/Her ${platform} username is ${username}**`
+          },
+          {
+            type: 14,
+            divider: true,
+            spacing: 1
+          }
+        ]
+      }
+    ]
+  };
+}
+
+// ------------------------------------
 // OWNER DM
 // ------------------------------------
 
-async function sendOwnerDM(env, message) {
+async function sendOwnerDM(env, messagePayload) {
   if (!env.OWNER_ID || !env.DISCORD_BOT_TOKEN) {
     throw new Error("Owner ID or bot token is missing.");
   }
@@ -1067,12 +1137,13 @@ async function sendOwnerDM(env, message) {
     {
       method: "POST",
       headers,
-      body: JSON.stringify({ content: message })
+      body: JSON.stringify(messagePayload)
     }
   );
 
   if (!messageResponse.ok) {
-    throw new Error("Couldn't send the buy request DM.");
+    const error = await messageResponse.text();
+    throw new Error(`Couldn't send the buy request DM: ${error}`);
   }
 }
 
@@ -1297,16 +1368,15 @@ async function handleCommand(interaction, env) {
     const discordDisplayName = getDisplayName(interaction, actor);
     const discordUsername = `@${actor.username}`;
 
-    const message =
-`
-───────────────────────────────────────
-Buy Request
-${discordDisplayName} (${discordUsername}) Wants to buy ${item}!
-He/She has ${account.balance.toLocaleString()} Token(s)!
-Platform: ${platform}
-Game: ${game}
-His/Her ${platform} username is ${resolvedUsername}
-───────────────────────────────────────`;
+    const message = buildBuyRequestCard({
+      displayName: discordDisplayName,
+      discordUsername,
+      item,
+      balance: account.balance,
+      platform,
+      game,
+      username: resolvedUsername
+    });
 
     try {
       await sendOwnerDM(env, message);
