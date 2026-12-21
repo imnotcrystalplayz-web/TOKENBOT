@@ -1,6 +1,24 @@
 
 const DISCORD_API = "https://discord.com/api/v10";
-const WORKER_VERSION = "TB-1.3";
+const WORKER_VERSION = "UB-1.0";
+
+const REWARDS = {
+  daily: 86400000,
+  weekly: 604800000,
+  monthly: 2592000000,
+  annually: 31536000000
+};
+
+const DEFAULTS = {
+  daily: 10,
+  weekly: 50,
+  monthly: 250,
+  annually: 2000
+};
+
+// ------------------------------------
+// GENERAL HELPERS
+// ------------------------------------
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -8,6 +26,122 @@ function json(data, status = 200) {
     headers: { "Content-Type": "application/json" }
   });
 }
+
+function hexToBytes(hex) {
+  if (
+    typeof hex !== "string" ||
+    !/^[0-9a-f]+$/i.test(hex) ||
+    hex.length % 2 !== 0
+  ) {
+    throw new Error("Invalid hexadecimal value.");
+  }
+
+  return new Uint8Array(
+    hex.match(/.{1,2}/g).map(byte => parseInt(byte, 16))
+  );
+}
+
+async function verifyDiscordRequest(request, body, publicKey) {
+  try {
+    const signature = request.headers.get("X-Signature-Ed25519");
+    const timestamp = request.headers.get("X-Signature-Timestamp");
+
+    if (!signature || !timestamp || !publicKey) {
+      return false;
+    }
+
+    const key = await crypto.subtle.importKey(
+      "raw",
+      hexToBytes(publicKey),
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+
+    return await crypto.subtle.verify(
+      "Ed25519",
+      key,
+      hexToBytes(signature),
+      new TextEncoder().encode(timestamp + body)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function reply(content, ephemeral = true) {
+  return {
+    type: 4,
+    data: {
+      content,
+      ...(ephemeral ? { flags: 64 } : {})
+    }
+  };
+}
+
+function getOption(interaction, name) {
+  return interaction.data.options?.find(
+    option => option.name === name
+  )?.value;
+}
+
+function getActor(interaction) {
+  return interaction.member?.user || interaction.user;
+}
+
+function getDisplayName(interaction, user) {
+  return interaction.member?.nick ||
+    user.global_name ||
+    user.username;
+}
+
+function cleanPlatform(value) {
+  return String(value || "").trim().toLowerCase();
+}
+
+function validPlatform(value) {
+  return /^[a-z0-9._-]{1,32}$/.test(value);
+}
+
+function hasPermission(interaction, env) {
+  const user = getActor(interaction);
+  const roles = interaction.member?.roles || [];
+
+  return user.id === env.OWNER_ID ||
+    roles.includes(env.TOKEN_HANDLER_ROLE_ID);
+}
+
+function formatTime(milliseconds) {
+  let seconds = Math.ceil(milliseconds / 1000);
+
+  const days = Math.floor(seconds / 86400);
+  seconds %= 86400;
+
+  const hours = Math.floor(seconds / 3600);
+  seconds %= 3600;
+
+  const minutes = Math.floor(seconds / 60);
+  seconds %= 60;
+
+  const parts = [];
+
+  if (days) parts.push(`${days} day${days === 1 ? "" : "s"}`);
+  if (hours) parts.push(`${hours} hour${hours === 1 ? "" : "s"}`);
+  if (minutes) parts.push(`${minutes} minute${minutes === 1 ? "" : "s"}`);
+
+  if (seconds || parts.length === 0) {
+    parts.push(`${seconds} second${seconds === 1 ? "" : "s"}`);
+  }
+
+  if (parts.length === 1) return parts[0];
+
+  return parts.slice(0, -1).join(", ") +
+    " and " + parts[parts.length - 1];
+}
+
+// ------------------------------------
+// SINGLE DATABASE CONNECTION
+// ------------------------------------
 
 function getDB(env) {
   const id = env.TOKEN_DB.idFromName("tokenbot-main");
@@ -19,7 +153,9 @@ async function db(env, action, data = {}) {
     "https://database.internal/",
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json"
+      },
       body: JSON.stringify({ action, ...data })
     }
   );
@@ -34,7 +170,7 @@ async function db(env, action, data = {}) {
 }
 
 // ------------------------------------
-// DURABLE OBJECT DATABASE
+// UNIFIED DURABLE OBJECT DATABASE
 // ------------------------------------
 
 export class TokenDatabase {
@@ -83,9 +219,32 @@ export class TokenDatabase {
         balance_after INTEGER NOT NULL,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
       );
+
+      CREATE TABLE IF NOT EXISTS settings (
+        reward TEXT PRIMARY KEY,
+        amount INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS claims (
+        user_id TEXT NOT NULL,
+        reward TEXT NOT NULL,
+        claimed_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, reward)
+      );
+
+      CREATE TABLE IF NOT EXISTS pending (
+        user_id TEXT NOT NULL,
+        reward TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        started_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, reward)
+      );
     `);
 
-    // DATABASE MIGRATION
+    // --------------------------------
+    // TRANSACTION TABLE MIGRATION
+    // --------------------------------
+
     const columns = Array.from(
       this.ctx.storage.sql.exec(
         "PRAGMA table_info(transactions)"
@@ -99,7 +258,7 @@ export class TokenDatabase {
       type: "TEXT NOT NULL DEFAULT 'legacy'",
       amount: "INTEGER NOT NULL DEFAULT 0",
       balance_after: "INTEGER NOT NULL DEFAULT 0",
-      created_at: "TEXT DEFAULT CURRENT_TIMESTAMP"
+      created_at: "TEXT"
     };
 
     for (const [column, definition] of Object.entries(migrations)) {
@@ -110,7 +269,6 @@ export class TokenDatabase {
       }
     }
 
-    // Synchronize legacy and current user ID columns.
     this.ctx.storage.sql.exec(`
       UPDATE transactions
       SET user_id = discord_id
@@ -119,7 +277,24 @@ export class TokenDatabase {
       UPDATE transactions
       SET discord_id = user_id
       WHERE discord_id IS NULL AND user_id IS NOT NULL;
+
+      UPDATE transactions
+      SET created_at = CURRENT_TIMESTAMP
+      WHERE created_at IS NULL;
     `);
+
+    // --------------------------------
+    // DEFAULT REWARD SETTINGS
+    // --------------------------------
+
+    for (const [reward, amount] of Object.entries(DEFAULTS)) {
+      this.ctx.storage.sql.exec(
+        `INSERT OR IGNORE INTO settings (reward, amount)
+         VALUES (?, ?)`,
+        reward,
+        amount
+      );
+    }
   }
 
   rows(query, ...params) {
@@ -130,7 +305,8 @@ export class TokenDatabase {
 
   ensureUser(userId) {
     this.ctx.storage.sql.exec(
-      "INSERT OR IGNORE INTO users (discord_id, balance) VALUES (?, 50)",
+      `INSERT OR IGNORE INTO users (discord_id, balance)
+       VALUES (?, 50)`,
       userId
     );
   }
@@ -149,7 +325,10 @@ export class TokenDatabase {
       const body = await request.json();
       const { action } = body;
 
+      // --------------------------------
       // BALANCE
+      // --------------------------------
+
       if (action === "balance") {
         const user = this.getUser(body.userId);
 
@@ -159,7 +338,10 @@ export class TokenDatabase {
         });
       }
 
+      // --------------------------------
       // GIVE / TAKE / RESET
+      // --------------------------------
+
       if (["give", "take", "reset"].includes(action)) {
         const userId = body.userId;
         const actorId = body.actorId;
@@ -176,7 +358,7 @@ export class TokenDatabase {
             return json({
               ok: false,
               error: "Invalid amount."
-            });
+            }, 400);
           }
 
           newBalance += amount;
@@ -186,7 +368,7 @@ export class TokenDatabase {
             return json({
               ok: false,
               error: "Balance limit exceeded."
-            });
+            }, 400);
           }
         }
 
@@ -195,14 +377,14 @@ export class TokenDatabase {
             return json({
               ok: false,
               error: "Invalid amount."
-            });
+            }, 400);
           }
 
           if (user.balance < amount) {
             return json({
               ok: false,
               error: "Insufficient balance."
-            });
+            }, 400);
           }
 
           newBalance -= amount;
@@ -238,9 +420,201 @@ export class TokenDatabase {
         });
       }
 
-      // DAILYBOT CREDIT API
+      // --------------------------------
+      // DAILY REWARD CONFIGURATION
+      // --------------------------------
+
+      if (action === "config") {
+        const rewards = {};
+
+        for (const row of this.rows(
+          "SELECT reward, amount FROM settings"
+        )) {
+          rewards[row.reward] = row.amount;
+        }
+
+        return json({
+          ok: true,
+          rewards
+        });
+      }
+
+      // --------------------------------
+      // SET DAILY / WEEKLY / MONTHLY / ANNUALLY
+      // --------------------------------
+
+      if (action === "set") {
+        if (!Object.hasOwn(DEFAULTS, body.reward)) {
+          return json({
+            ok: false,
+            error: "Invalid reward."
+          }, 400);
+        }
+
+        if (
+          !Number.isSafeInteger(body.amount) ||
+          body.amount <= 0
+        ) {
+          return json({
+            ok: false,
+            error: "Invalid reward amount."
+          }, 400);
+        }
+
+        this.ctx.storage.sql.exec(
+          "UPDATE settings SET amount = ? WHERE reward = ?",
+          body.amount,
+          body.reward
+        );
+
+        return json({ ok: true });
+      }
+
+      // --------------------------------
+      // RESERVE REWARD CLAIM
+      // --------------------------------
+
+      if (action === "reserve") {
+        const { userId, reward, now, cooldown } = body;
+
+        if (
+          typeof userId !== "string" ||
+          !/^\d{17,22}$/.test(userId) ||
+          !Object.hasOwn(REWARDS, reward) ||
+          !Number.isFinite(now) ||
+          !Number.isSafeInteger(cooldown) ||
+          cooldown !== REWARDS[reward]
+        ) {
+          return json({
+            ok: false,
+            error: "Invalid claim request."
+          }, 400);
+        }
+
+        const last = this.rows(
+          `SELECT claimed_at FROM claims
+           WHERE user_id = ? AND reward = ?`,
+          userId,
+          reward
+        )[0];
+
+        if (last) {
+          const remaining = cooldown - (now - last.claimed_at);
+
+          if (remaining > 0) {
+            return json({
+              ok: true,
+              status: "cooldown",
+              remaining
+            });
+          }
+        }
+
+        const existing = this.rows(
+          `SELECT idempotency_key, started_at FROM pending
+           WHERE user_id = ? AND reward = ?`,
+          userId,
+          reward
+        )[0];
+
+        if (existing && now - existing.started_at < 120000) {
+          return json({
+            ok: true,
+            status: "pending"
+          });
+        }
+
+        const idempotencyKey = existing
+          ? existing.idempotency_key
+          : crypto.randomUUID();
+
+        this.ctx.storage.sql.exec(
+          `INSERT OR REPLACE INTO pending
+           (user_id, reward, idempotency_key, started_at)
+           VALUES (?, ?, ?, ?)`,
+          userId,
+          reward,
+          idempotencyKey,
+          now
+        );
+
+        return json({
+          ok: true,
+          status: "reserved",
+          idempotencyKey
+        });
+      }
+
+      // --------------------------------
+      // COMMIT REWARD CLAIM
+      // --------------------------------
+
+      if (action === "commit") {
+        const pending = this.rows(
+          `SELECT idempotency_key FROM pending
+           WHERE user_id = ? AND reward = ?`,
+          body.userId,
+          body.reward
+        )[0];
+
+        if (
+          !pending ||
+          pending.idempotency_key !== body.idempotencyKey
+        ) {
+          return json({
+            ok: false,
+            error: "Claim reservation expired."
+          }, 409);
+        }
+
+        this.ctx.storage.sql.exec(
+          `INSERT OR REPLACE INTO claims
+           (user_id, reward, claimed_at)
+           VALUES (?, ?, ?)`,
+          body.userId,
+          body.reward,
+          body.claimedAt
+        );
+
+        this.ctx.storage.sql.exec(
+          `DELETE FROM pending
+           WHERE user_id = ? AND reward = ?`,
+          body.userId,
+          body.reward
+        );
+
+        return json({ ok: true });
+      }
+
+      // --------------------------------
+      // RELEASE REWARD CLAIM
+      // --------------------------------
+
+      if (action === "release") {
+        this.ctx.storage.sql.exec(
+          `DELETE FROM pending
+           WHERE user_id = ?
+           AND reward = ?
+           AND idempotency_key = ?`,
+          body.userId,
+          body.reward,
+          body.idempotencyKey
+        );
+
+        return json({ ok: true });
+      }
+
+      // --------------------------------
+      // CREDIT REWARD
+      // --------------------------------
+
       if (action === "credit") {
-        const { userId, amount, idempotencyKey, reason } = body;
+        const {
+          userId,
+          amount,
+          idempotencyKey,
+          reward
+        } = body;
 
         if (
           typeof userId !== "string" ||
@@ -270,6 +644,13 @@ export class TokenDatabase {
           }, 400);
         }
 
+        if (!Object.hasOwn(REWARDS, reward)) {
+          return json({
+            ok: false,
+            error: "Invalid reward."
+          }, 400);
+        }
+
         const result = this.ctx.storage.transactionSync(() => {
           const previous = this.rows(
             `SELECT user_id, amount, balance_after
@@ -286,7 +667,7 @@ export class TokenDatabase {
               return {
                 ok: false,
                 conflict: true,
-                error: "Idempotency key was already used for a different credit."
+                error: "Idempotency key conflict."
               };
             }
 
@@ -321,8 +702,8 @@ export class TokenDatabase {
              VALUES (?, ?, ?, ?, ?, ?)`,
             userId,
             userId,
-            "DailyBot",
-            "dailybot_credit",
+            "Reward System",
+            `${reward}_reward`,
             amount,
             newBalance
           );
@@ -351,7 +732,10 @@ export class TokenDatabase {
         return json(result);
       }
 
+      // --------------------------------
       // GET USERNAME
+      // --------------------------------
+
       if (action === "get_username") {
         const result = this.rows(
           `SELECT username FROM platform_usernames
@@ -366,7 +750,10 @@ export class TokenDatabase {
         });
       }
 
+      // --------------------------------
       // SET USERNAME
+      // --------------------------------
+
       if (action === "set_username") {
         this.ensureUser(body.userId);
 
@@ -386,7 +773,10 @@ export class TokenDatabase {
         return json({ ok: true });
       }
 
+      // --------------------------------
       // REMOVE USERNAME
+      // --------------------------------
+
       if (action === "remove_username") {
         const existing = this.rows(
           `SELECT username FROM platform_usernames
@@ -418,6 +808,8 @@ export class TokenDatabase {
       }, 400);
 
     } catch (error) {
+      console.error("[DATABASE ERROR]", error.message);
+
       return json({
         ok: false,
         error: error.message
@@ -427,144 +819,7 @@ export class TokenDatabase {
 }
 
 // ------------------------------------
-// DISCORD SIGNATURE VERIFICATION
-// ------------------------------------
-
-function hexToBytes(hex) {
-  if (!/^[0-9a-f]+$/i.test(hex) || hex.length % 2 !== 0) {
-    throw new Error("Invalid hexadecimal value.");
-  }
-
-  const bytes = new Uint8Array(hex.length / 2);
-
-  for (let i = 0; i < bytes.length; i++) {
-    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
-
-  return bytes;
-}
-
-async function verifyDiscordRequest(request, body, publicKey) {
-  try {
-    const signature = request.headers.get("X-Signature-Ed25519");
-    const timestamp = request.headers.get("X-Signature-Timestamp");
-
-    if (!signature || !timestamp || !publicKey) {
-      return false;
-    }
-
-    const key = await crypto.subtle.importKey(
-      "raw",
-      hexToBytes(publicKey),
-      { name: "Ed25519" },
-      false,
-      ["verify"]
-    );
-
-    return await crypto.subtle.verify(
-      "Ed25519",
-      key,
-      hexToBytes(signature),
-      new TextEncoder().encode(timestamp + body)
-    );
-  } catch {
-    return false;
-  }
-}
-
-// ------------------------------------
-// DISCORD RESPONSE HELPERS
-// ------------------------------------
-
-function reply(content, ephemeral = true) {
-  return {
-    type: 4,
-    data: {
-      content,
-      ...(ephemeral ? { flags: 64 } : {})
-    }
-  };
-}
-
-function getOption(interaction, name) {
-  return interaction.data.options?.find(
-    option => option.name === name
-  )?.value;
-}
-
-function getActor(interaction) {
-  return interaction.member?.user || interaction.user;
-}
-
-function getDisplayName(interaction, user) {
-  return interaction.member?.nick ||
-    user.global_name ||
-    user.username;
-}
-
-function hasPermission(interaction, env) {
-  const user = getActor(interaction);
-  const roles = interaction.member?.roles || [];
-
-  return user.id === env.OWNER_ID ||
-    roles.includes(env.TOKEN_HANDLER_ROLE_ID);
-}
-
-function cleanPlatform(value) {
-  return String(value || "").trim().toLowerCase();
-}
-
-function validPlatform(value) {
-  return /^[a-z0-9._-]{1,32}$/.test(value);
-}
-
-// ------------------------------------
-// OWNER DM
-// ------------------------------------
-
-async function sendOwnerDM(env, message) {
-  if (!env.OWNER_ID || !env.DISCORD_BOT_TOKEN) {
-    throw new Error("Owner ID or bot token is missing.");
-  }
-
-  const headers = {
-    "Authorization": `Bot ${env.DISCORD_BOT_TOKEN}`,
-    "Content-Type": "application/json"
-  };
-
-  const dmResponse = await fetch(
-    `${DISCORD_API}/users/@me/channels`,
-    {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        recipient_id: env.OWNER_ID
-      })
-    }
-  );
-
-  const dm = await dmResponse.json();
-
-  if (!dmResponse.ok) {
-    throw new Error("Couldn't open the owner's DM.");
-  }
-
-  const messageResponse = await fetch(
-    `${DISCORD_API}/channels/${dm.id}/messages`,
-    {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ content: message })
-    }
-  );
-
-  if (!messageResponse.ok) {
-    throw new Error("Couldn't send the buy request DM.");
-  }
-}
-
-// ------------------------------------
-// SLASH COMMAND DEFINITIONS
+// DISCORD COMMAND OPTIONS
 // ------------------------------------
 
 const STRING = 3;
@@ -599,10 +854,14 @@ function integerOption(name = "amount") {
   };
 }
 
+// ------------------------------------
+// ALL COMMAND DEFINITIONS
+// ------------------------------------
+
 const commands = [
   {
     name: "ping",
-    description: "Check if TokenBot is online"
+    description: "Check if the bot is online"
   },
 
   ...["tokenbalance", "tokenbal", "tb"].map(name => ({
@@ -693,18 +952,45 @@ const commands = [
       stringOption("platform", "Game platform, e.g. roblox"),
       stringOption("game", "Game name, e.g. doors"),
       stringOption("item", "What you want to buy"),
-      stringOption("username", "Username, or *platform for your registered username")
+      stringOption("username", "Username, or *platform for registered username")
     ]
   },
 
   {
     name: "youtubeverify",
     description: "YouTube verification (not configured yet)"
+  },
+
+  ...Object.keys(REWARDS).map(reward => ({
+    name: "set" + reward,
+    description: `Set the ${reward} reward amount.`,
+    options: [
+      integerOption()
+    ]
+  })),
+
+  {
+    name: "claim",
+    description: "Claim a reward.",
+    options: [
+      {
+        type: STRING,
+        name: "reward",
+        description: "Select your reward",
+        required: true,
+        choices: [
+          { name: "Daily", value: "daily" },
+          { name: "Weekly", value: "weekly" },
+          { name: "Monthly", value: "monthly" },
+          { name: "Annually", value: "annually" }
+        ]
+      }
+    ]
   }
 ];
 
 // ------------------------------------
-// COMMAND REGISTRATION
+// REGISTER ALL COMMANDS
 // ------------------------------------
 
 async function registerCommands(env) {
@@ -738,7 +1024,52 @@ async function registerCommands(env) {
 }
 
 // ------------------------------------
-// COMMAND HANDLER
+// OWNER DM
+// ------------------------------------
+
+async function sendOwnerDM(env, message) {
+  if (!env.OWNER_ID || !env.DISCORD_BOT_TOKEN) {
+    throw new Error("Owner ID or bot token is missing.");
+  }
+
+  const headers = {
+    "Authorization": `Bot ${env.DISCORD_BOT_TOKEN}`,
+    "Content-Type": "application/json"
+  };
+
+  const dmResponse = await fetch(
+    `${DISCORD_API}/users/@me/channels`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        recipient_id: env.OWNER_ID
+      })
+    }
+  );
+
+  const dm = await dmResponse.json();
+
+  if (!dmResponse.ok) {
+    throw new Error("Couldn't open the owner's DM.");
+  }
+
+  const messageResponse = await fetch(
+    `${DISCORD_API}/channels/${dm.id}/messages`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ content: message })
+    }
+  );
+
+  if (!messageResponse.ok) {
+    throw new Error("Couldn't send the buy request DM.");
+  }
+}
+
+// ------------------------------------
+// MAIN COMMAND HANDLER
 // ------------------------------------
 
 async function handleCommand(interaction, env) {
@@ -746,9 +1077,13 @@ async function handleCommand(interaction, env) {
   const actor = getActor(interaction);
   const actorId = actor.id;
 
+  // PING
+
   if (command === "ping") {
-    return reply("Pong! TokenBot is online.");
+    return reply("Pong! The unified bot is online.");
   }
+
+  // BALANCE
 
   if (["tokenbalance", "tokenbal", "tb"].includes(command)) {
     const result = await db(env, "balance", {
@@ -759,6 +1094,8 @@ async function handleCommand(interaction, env) {
       `You have **${result.balance.toLocaleString()} Token(s)!**`
     );
   }
+
+  // OTHER USER BALANCE
 
   if (["tokenbalspect", "tokenbalancespectation", "tbs"].includes(command)) {
     const target = getOption(interaction, "user");
@@ -771,6 +1108,8 @@ async function handleCommand(interaction, env) {
       `<@${target}> has **${result.balance.toLocaleString()} Token(s)!**`
     );
   }
+
+  // GIVE / TAKE / RESET
 
   if (["give", "take", "reset"].includes(command)) {
     if (!hasPermission(interaction, env)) {
@@ -802,6 +1141,8 @@ async function handleCommand(interaction, env) {
       `Successfully reset <@${target}>'s balance to **50 Token(s)**.`
     );
   }
+
+  // REGISTER
 
   if (["register", "reg"].includes(command)) {
     const platform = cleanPlatform(getOption(interaction, "platform"));
@@ -837,6 +1178,8 @@ async function handleCommand(interaction, env) {
     );
   }
 
+  // UNREGISTER
+
   if (["unregister", "unreg"].includes(command)) {
     const platform = cleanPlatform(getOption(interaction, "platform"));
 
@@ -844,7 +1187,7 @@ async function handleCommand(interaction, env) {
       return reply("Invalid platform name.");
     }
 
-    const result = await db(env, "remove_username", {
+    await db(env, "remove_username", {
       userId: actorId,
       platform
     });
@@ -853,6 +1196,8 @@ async function handleCommand(interaction, env) {
       `Successfully unregistered your **${platform}** username.`
     );
   }
+
+  // REREGISTER
 
   if (["reregister", "rereg"].includes(command)) {
     const platform = cleanPlatform(getOption(interaction, "platform"));
@@ -887,6 +1232,8 @@ async function handleCommand(interaction, env) {
       `Successfully updated your **${platform}** username to **${username}**!`
     );
   }
+
+  // BUY REQUEST
 
   if (command === "requestbuy") {
     const platform = cleanPlatform(getOption(interaction, "platform"));
@@ -955,7 +1302,9 @@ His/Her ${platform} username is ${resolvedUsername}
 
     try {
       await sendOwnerDM(env, message);
-    } catch {
+    } catch (error) {
+      console.error("[BUY REQUEST ERROR]", error.message);
+
       return reply(
         "Your buy request couldn't be sent. Please try again later."
       );
@@ -964,89 +1313,114 @@ His/Her ${platform} username is ${resolvedUsername}
     return reply("Your Buy Request has been successfully sent to the owner!");
   }
 
+  // YOUTUBE VERIFY
+
   if (command === "youtubeverify") {
     return reply("YouTube verification isn't configured yet.");
   }
 
+  // SET REWARDS
+
+  if (command.startsWith("set")) {
+    if (!hasPermission(interaction, env)) {
+      return reply("You don't have permission to use this command.");
+    }
+
+    const reward = command.slice(3);
+    const amount = getOption(interaction, "amount");
+
+    if (!Object.hasOwn(REWARDS, reward)) {
+      return reply("Invalid reward type.");
+    }
+
+    if (!Number.isSafeInteger(amount) || amount <= 0) {
+      return reply("Please enter a valid positive number.");
+    }
+
+    await db(env, "set", {
+      reward,
+      amount
+    });
+
+    return reply(
+      `The ${reward} reward has been updated to ${amount.toLocaleString()} tokens.`
+    );
+  }
+
+  // CLAIM REWARDS
+
+  if (command === "claim") {
+    const reward = getOption(interaction, "reward");
+
+    if (!Object.hasOwn(REWARDS, reward)) {
+      return reply("Invalid reward selection.");
+    }
+
+    const config = await db(env, "config");
+    const amount = config.rewards[reward];
+
+    if (!Number.isSafeInteger(amount) || amount <= 0) {
+      return reply("This reward is currently unavailable.");
+    }
+
+    const now = Date.now();
+
+    const reservation = await db(env, "reserve", {
+      userId: actorId,
+      reward,
+      now,
+      cooldown: REWARDS[reward]
+    });
+
+    if (reservation.status === "cooldown") {
+      return reply(
+        "This reward has already been claimed. Please try again after " +
+        formatTime(reservation.remaining) + "."
+      );
+    }
+
+    if (reservation.status === "pending") {
+      return reply(
+        "Your reward is currently being processed. Please try again shortly."
+      );
+    }
+
+    try {
+      await db(env, "credit", {
+        userId: actorId,
+        amount,
+        reward,
+        idempotencyKey: reservation.idempotencyKey
+      });
+
+      await db(env, "commit", {
+        userId: actorId,
+        reward,
+        idempotencyKey: reservation.idempotencyKey,
+        claimedAt: Date.now()
+      });
+
+      return reply(
+        `Successfully claimed your ${reward} reward of ${amount.toLocaleString()} tokens!`
+      );
+
+    } catch (error) {
+      console.error(
+        "[CLAIM ERROR]",
+        error.message,
+        error.stack
+      );
+
+      // Keep the pending reservation.
+      // The same idempotency key is reused on retry.
+
+      return reply(
+        "Your reward could not be confirmed yet. Please try again shortly."
+      );
+    }
+  }
+
   return reply("Unknown command.");
-}
-
-// ------------------------------------
-// TOKENBOT API
-// ------------------------------------
-
-async function handleCreditAPI(request, env) {
-  if (request.method !== "POST") {
-    return json({
-      ok: false,
-      error: "Method not allowed. Use POST."
-    }, 405);
-  }
-
-  if (!env.TOKENBOT_API_KEY) {
-    return json({
-      ok: false,
-      error: "API authentication is not configured."
-    }, 500);
-  }
-
-  const authorization = request.headers.get("Authorization");
-
-  if (authorization !== `Bearer ${env.TOKENBOT_API_KEY}`) {
-    return json({
-      ok: false,
-      error: "Unauthorized."
-    }, 401);
-  }
-
-  let body;
-
-  try {
-    body = await request.json();
-  } catch {
-    return json({
-      ok: false,
-      error: "Invalid JSON."
-    }, 400);
-  }
-
-  const idempotencyKey = request.headers.get("Idempotency-Key");
-
-  if (!idempotencyKey || idempotencyKey !== body.idempotency_key) {
-    return json({
-      ok: false,
-      error: "Missing or mismatched idempotency key."
-    }, 400);
-  }
-
-  if (body.source !== "DailyBot") {
-    return json({
-      ok: false,
-      error: "Invalid API source."
-    }, 403);
-  }
-
-  try {
-    const result = await db(env, "credit", {
-      userId: body.user_id,
-      amount: body.amount,
-      idempotencyKey,
-      reason: body.reason
-    });
-
-    return json({
-      ok: true,
-      credited: result.duplicate ? 0 : body.amount,
-      duplicate: result.duplicate,
-      balance: result.balance
-    });
-
-  } catch (error) {
-    return json({
-      ok: false,
-      error: error.message
-    }, 400);
-  }
 }
 
 // ------------------------------------
@@ -1057,25 +1431,27 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
+    // HEALTH
+
     if (url.pathname === "/health") {
       return json({
         status: "online",
-        message: "TokenBot database is ready!",
-        version: WORKER_VERSION
+        version: WORKER_VERSION,
+        message: "Unified bot is running!"
       });
     }
+
+    // VERSION
 
     if (url.pathname === "/version") {
       return json({
         version: WORKER_VERSION,
-        commandCount: commands.length,
-        commands: commands.map(command => command.name)
+        commands,
+        commandCount: commands.length
       });
     }
 
-    if (url.pathname === "/api/credit") {
-      return handleCreditAPI(request, env);
-    }
+    // REGISTER COMMANDS
 
     if (url.pathname === "/register") {
       if (request.method !== "POST") {
@@ -1084,14 +1460,13 @@ export default {
         }, 405);
       }
 
-      const authorization = request.headers.get("Authorization");
-
       if (
         !env.SETUP_SECRET ||
-        authorization !== `Bearer ${env.SETUP_SECRET}`
+        request.headers.get("Authorization") !==
+        `Bearer ${env.SETUP_SECRET}`
       ) {
         return json({
-          error: "Unauthorized"
+          error: "Unauthorized."
         }, 401);
       }
 
@@ -1106,13 +1481,17 @@ export default {
         });
 
       } catch (error) {
+        console.error("[REGISTER ERROR]", error.message);
+
         return json({
           status: "error",
-          version: WORKER_VERSION,
           message: error.message
         }, 500);
       }
     }
+
+    // DISCORD INTERACTIONS
+    // Use the root URL as the interaction endpoint.
 
     if (request.method === "POST" && url.pathname === "/") {
       const body = await request.text();
@@ -1149,7 +1528,11 @@ export default {
           return json(response);
 
         } catch (error) {
-          console.error("[COMMAND ERROR]", error.message);
+          console.error(
+            "[COMMAND ERROR]",
+            error.message,
+            error.stack
+          );
 
           return json(
             reply("An unexpected error occurred. Please try again.")
@@ -1159,7 +1542,7 @@ export default {
     }
 
     return json({
-      error: "Not found"
+      error: "Not found."
     }, 404);
   }
 };
