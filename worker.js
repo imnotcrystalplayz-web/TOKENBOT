@@ -1,6 +1,6 @@
 
 const DISCORD_API = "https://discord.com/api/v10";
-const WORKER_VERSION = "TB-1.1";
+const WORKER_VERSION = "TB-1.2";
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -74,6 +74,14 @@ export class TokenDatabase {
         balance_after INTEGER NOT NULL,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
       );
+
+      CREATE TABLE IF NOT EXISTS api_idempotency (
+        idempotency_key TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        amount INTEGER NOT NULL,
+        balance_after INTEGER NOT NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+      );
     `);
   }
 
@@ -104,6 +112,8 @@ export class TokenDatabase {
       const body = await request.json();
       const { action } = body;
 
+      // BALANCE
+
       if (action === "balance") {
         const user = this.getUser(body.userId);
 
@@ -112,6 +122,8 @@ export class TokenDatabase {
           balance: user.balance
         });
       }
+
+      // GIVE / TAKE / RESET
 
       if (["give", "take", "reset"].includes(action)) {
         const userId = body.userId;
@@ -190,6 +202,127 @@ export class TokenDatabase {
         });
       }
 
+      // DAILYBOT CREDIT API
+
+      if (action === "credit") {
+        const { userId, amount, idempotencyKey, reason } = body;
+
+        if (
+          typeof userId !== "string" ||
+          !/^\d{17,22}$/.test(userId)
+        ) {
+          return json({
+            ok: false,
+            error: "Invalid Discord user ID."
+          }, 400);
+        }
+
+        if (
+          !Number.isSafeInteger(amount) ||
+          amount <= 0
+        ) {
+          return json({
+            ok: false,
+            error: "Invalid credit amount."
+          }, 400);
+        }
+
+        if (
+          typeof idempotencyKey !== "string" ||
+          idempotencyKey.length < 1 ||
+          idempotencyKey.length > 200
+        ) {
+          return json({
+            ok: false,
+            error: "Invalid idempotency key."
+          }, 400);
+        }
+
+        // Perform the balance update and idempotency record
+        // in one SQLite transaction.
+
+        const result = this.ctx.storage.transactionSync(() => {
+          const previous = this.rows(
+            `SELECT user_id, amount, balance_after
+             FROM api_idempotency
+             WHERE idempotency_key = ?`,
+            idempotencyKey
+          )[0];
+
+          if (previous) {
+            if (
+              previous.user_id !== userId ||
+              previous.amount !== amount
+            ) {
+              return {
+                ok: false,
+                conflict: true,
+                error: "Idempotency key was already used for a different credit."
+              };
+            }
+
+            return {
+              ok: true,
+              duplicate: true,
+              balance: previous.balance_after
+            };
+          }
+
+          this.ensureUser(userId);
+
+          const user = this.getUser(userId);
+          const newBalance = user.balance + amount;
+
+          if (!Number.isSafeInteger(newBalance)) {
+            return {
+              ok: false,
+              error: "Balance limit exceeded."
+            };
+          }
+
+          this.ctx.storage.sql.exec(
+            "UPDATE users SET balance = ? WHERE discord_id = ?",
+            newBalance,
+            userId
+          );
+
+          this.ctx.storage.sql.exec(
+            `INSERT INTO transactions
+             (user_id, actor_id, type, amount, balance_after)
+             VALUES (?, ?, ?, ?, ?)`,
+            userId,
+            "DailyBot",
+            "dailybot_credit",
+            amount,
+            newBalance
+          );
+
+          this.ctx.storage.sql.exec(
+            `INSERT INTO api_idempotency
+             (idempotency_key, user_id, amount, balance_after)
+             VALUES (?, ?, ?, ?)`,
+            idempotencyKey,
+            userId,
+            amount,
+            newBalance
+          );
+
+          return {
+            ok: true,
+            duplicate: false,
+            balance: newBalance
+          };
+        });
+
+        if (!result.ok) {
+          return json(result, result.conflict ? 409 : 400);
+        }
+
+        return json(result);
+      }
+
+      // GET USERNAME
+
       if (action === "get_username") {
         const result = this.rows(
           `SELECT username FROM platform_usernames
@@ -203,6 +336,8 @@ export class TokenDatabase {
           username: result?.username || null
         });
       }
+
+      // SET USERNAME
 
       if (action === "set_username") {
         this.ensureUser(body.userId);
@@ -222,6 +357,8 @@ export class TokenDatabase {
 
         return json({ ok: true });
       }
+
+      // REMOVE USERNAME
 
       if (action === "remove_username") {
         const existing = this.rows(
@@ -585,13 +722,9 @@ async function handleCommand(interaction, env) {
   const actor = getActor(interaction);
   const actorId = actor.id;
 
-  // PING
-
   if (command === "ping") {
     return reply("Pong! TokenBot is online.");
   }
-
-  // TOKEN BALANCE
 
   if (["tokenbalance", "tokenbal", "tb"].includes(command)) {
     const result = await db(env, "balance", {
@@ -602,8 +735,6 @@ async function handleCommand(interaction, env) {
       `You have **${result.balance.toLocaleString()} Token(s)!**`
     );
   }
-
-  // OTHER USER'S BALANCE
 
   if (
     ["tokenbalspect", "tokenbalancespectation", "tbs"].includes(command)
@@ -618,8 +749,6 @@ async function handleCommand(interaction, env) {
       `<@${target}> has **${result.balance.toLocaleString()} Token(s)!**`
     );
   }
-
-  // GIVE / TAKE / RESET
 
   if (["give", "take", "reset"].includes(command)) {
     if (!hasPermission(interaction, env)) {
@@ -651,8 +780,6 @@ async function handleCommand(interaction, env) {
       `Successfully reset <@${target}>'s balance to **50 Token(s)**.`
     );
   }
-
-  // REGISTER / REG
 
   if (["register", "reg"].includes(command)) {
     const platform = cleanPlatform(
@@ -695,8 +822,6 @@ async function handleCommand(interaction, env) {
     );
   }
 
-  // UNREGISTER / UNREG
-
   if (["unregister", "unreg"].includes(command)) {
     const platform = cleanPlatform(
       getOption(interaction, "platform")
@@ -715,8 +840,6 @@ async function handleCommand(interaction, env) {
       `Successfully unregistered your **${platform}** username.`
     );
   }
-
-  // REREGISTER / REREG
 
   if (["reregister", "rereg"].includes(command)) {
     const platform = cleanPlatform(
@@ -759,8 +882,6 @@ async function handleCommand(interaction, env) {
     );
   }
 
-  // REQUEST BUY
-
   if (command === "requestbuy") {
     const platform = cleanPlatform(
       getOption(interaction, "platform")
@@ -791,8 +912,6 @@ async function handleCommand(interaction, env) {
     }
 
     let resolvedUsername = usernameInput;
-
-    // *platform means use a saved username
 
     if (usernameInput.startsWith("*")) {
       const requestedPlatform = cleanPlatform(
@@ -847,7 +966,7 @@ His/Her ${platform} username is ${resolvedUsername}
 
     try {
       await sendOwnerDM(env, message);
-    } catch (error) {
+    } catch {
       return reply(
         "Your buy request couldn't be sent. Please try again later."
       );
@@ -858,8 +977,6 @@ His/Her ${platform} username is ${resolvedUsername}
     );
   }
 
-  // YOUTUBE VERIFY
-
   if (command === "youtubeverify") {
     return reply(
       "YouTube verification isn't configured yet."
@@ -867,6 +984,87 @@ His/Her ${platform} username is ${resolvedUsername}
   }
 
   return reply("Unknown command.");
+}
+
+// ------------------------------------
+// TOKENBOT API
+// ------------------------------------
+
+async function handleCreditAPI(request, env) {
+  if (request.method !== "POST") {
+    return json({
+      ok: false,
+      error: "Method not allowed. Use POST."
+    }, 405);
+  }
+
+  if (!env.TOKENBOT_API_KEY) {
+    return json({
+      ok: false,
+      error: "API authentication is not configured."
+    }, 500);
+  }
+
+  const authorization = request.headers.get("Authorization");
+
+  if (authorization !== `Bearer ${env.TOKENBOT_API_KEY}`) {
+    return json({
+      ok: false,
+      error: "Unauthorized."
+    }, 401);
+  }
+
+  let body;
+
+  try {
+    body = await request.json();
+  } catch {
+    return json({
+      ok: false,
+      error: "Invalid JSON."
+    }, 400);
+  }
+
+  const idempotencyKey = request.headers.get("Idempotency-Key");
+
+  if (
+    !idempotencyKey ||
+    idempotencyKey !== body.idempotency_key
+  ) {
+    return json({
+      ok: false,
+      error: "Missing or mismatched idempotency key."
+    }, 400);
+  }
+
+  if (body.source !== "DailyBot") {
+    return json({
+      ok: false,
+      error: "Invalid API source."
+    }, 403);
+  }
+
+  try {
+    const result = await db(env, "credit", {
+      userId: body.user_id,
+      amount: body.amount,
+      idempotencyKey,
+      reason: body.reason
+    });
+
+    return json({
+      ok: true,
+      credited: result.duplicate ? 0 : body.amount,
+      duplicate: result.duplicate,
+      balance: result.balance
+    });
+
+  } catch (error) {
+    return json({
+      ok: false,
+      error: error.message
+    }, 400);
+  }
 }
 
 // ------------------------------------
@@ -895,6 +1093,12 @@ export default {
         commandCount: commands.length,
         commands: commands.map(command => command.name)
       });
+    }
+
+    // DAILYBOT CREDIT API
+
+    if (url.pathname === "/api/credit") {
+      return handleCreditAPI(request, env);
     }
 
     // REGISTER DISCORD SLASH COMMANDS
@@ -963,13 +1167,9 @@ export default {
         });
       }
 
-      // DISCORD PING
-
       if (interaction.type === 1) {
         return json({ type: 1 });
       }
-
-      // SLASH COMMANDS
 
       if (interaction.type === 2) {
         try {
@@ -980,7 +1180,7 @@ export default {
 
           return json(response);
 
-        } catch (error) {
+        } catch {
           return json(
             reply("An unexpected error occurred. Please try again.")
           );
