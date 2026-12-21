@@ -1,5 +1,6 @@
 
 const DISCORD_API = "https://discord.com/api/v10";
+const WORKER_VERSION = "TB-1.1";
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -14,13 +15,22 @@ function getDB(env) {
 }
 
 async function db(env, action, data = {}) {
-  const response = await getDB(env).fetch("https://database.internal/", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action, ...data })
-  });
+  const response = await getDB(env).fetch(
+    "https://database.internal/",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, ...data })
+    }
+  );
 
-  return response.json();
+  const result = await response.json();
+
+  if (!response.ok || !result.ok) {
+    throw new Error(result.error || "Database operation failed.");
+  }
+
+  return result;
 }
 
 // ------------------------------------
@@ -103,7 +113,7 @@ export class TokenDatabase {
         });
       }
 
-      if (action === "give" || action === "take" || action === "reset") {
+      if (["give", "take", "reset"].includes(action)) {
         const userId = body.userId;
         const actorId = body.actorId;
         const amount = Number(body.amount || 0);
@@ -116,20 +126,36 @@ export class TokenDatabase {
 
         if (action === "give") {
           if (!Number.isSafeInteger(amount) || amount <= 0) {
-            return json({ ok: false, error: "Invalid amount." });
+            return json({
+              ok: false,
+              error: "Invalid amount."
+            });
           }
 
           newBalance += amount;
           transactionAmount = amount;
+
+          if (!Number.isSafeInteger(newBalance)) {
+            return json({
+              ok: false,
+              error: "Balance limit exceeded."
+            });
+          }
         }
 
         if (action === "take") {
           if (!Number.isSafeInteger(amount) || amount <= 0) {
-            return json({ ok: false, error: "Invalid amount." });
+            return json({
+              ok: false,
+              error: "Invalid amount."
+            });
           }
 
           if (user.balance < amount) {
-            return json({ ok: false, error: "Insufficient balance." });
+            return json({
+              ok: false,
+              error: "Insufficient balance."
+            });
           }
 
           newBalance -= amount;
@@ -152,7 +178,7 @@ export class TokenDatabase {
            (user_id, actor_id, type, amount, balance_after)
            VALUES (?, ?, ?, ?, ?)`,
           userId,
-          actorId,
+          actorId || null,
           action,
           transactionAmount,
           newBalance
@@ -241,6 +267,10 @@ export class TokenDatabase {
 // ------------------------------------
 
 function hexToBytes(hex) {
+  if (!/^[0-9a-f]+$/i.test(hex) || hex.length % 2 !== 0) {
+    throw new Error("Invalid hexadecimal value.");
+  }
+
   const bytes = new Uint8Array(hex.length / 2);
 
   for (let i = 0; i < bytes.length; i++) {
@@ -442,7 +472,7 @@ const commands = [
 
   {
     name: "register",
-    description: "Register your main gaming username",
+    description: "Register a gaming platform username",
     options: [
       stringOption("platform", "Gaming platform, e.g. roblox"),
       stringOption("username", "Your username on that platform")
@@ -451,7 +481,7 @@ const commands = [
 
   {
     name: "reg",
-    description: "Register your main gaming username",
+    description: "Register a gaming platform username",
     options: [
       stringOption("platform", "Gaming platform, e.g. roblox"),
       stringOption("username", "Your username on that platform")
@@ -499,7 +529,10 @@ const commands = [
       stringOption("platform", "Game platform, e.g. roblox"),
       stringOption("game", "Game name, e.g. doors"),
       stringOption("item", "What you want to buy"),
-      stringOption("username", "Username, or *platform for your registered username")
+      stringOption(
+        "username",
+        "Username, or *platform for your registered username"
+      )
     ]
   },
 
@@ -514,6 +547,14 @@ const commands = [
 // ------------------------------------
 
 async function registerCommands(env) {
+  if (
+    !env.DISCORD_APPLICATION_ID ||
+    !env.GUILD_ID ||
+    !env.DISCORD_BOT_TOKEN
+  ) {
+    throw new Error("Missing Discord registration configuration.");
+  }
+
   const response = await fetch(
     `${DISCORD_API}/applications/${env.DISCORD_APPLICATION_ID}/guilds/${env.GUILD_ID}/commands`,
     {
@@ -564,7 +605,9 @@ async function handleCommand(interaction, env) {
 
   // OTHER USER'S BALANCE
 
-  if (["tokenbalspect", "tokenbalancespectation", "tbs"].includes(command)) {
+  if (
+    ["tokenbalspect", "tokenbalancespectation", "tbs"].includes(command)
+  ) {
     const target = getOption(interaction, "user");
 
     const result = await db(env, "balance", {
@@ -591,10 +634,6 @@ async function handleCommand(interaction, env) {
       actorId,
       amount
     });
-
-    if (!result.ok) {
-      return reply(result.error || "Something went wrong.");
-    }
 
     if (command === "give") {
       return reply(
@@ -629,7 +668,9 @@ async function handleCommand(interaction, env) {
     }
 
     if (!username || username.length > 100) {
-      return reply("Please enter a valid username (maximum 100 characters).");
+      return reply(
+        "Please enter a valid username (maximum 100 characters)."
+      );
     }
 
     const existing = await db(env, "get_username", {
@@ -670,10 +711,6 @@ async function handleCommand(interaction, env) {
       platform
     });
 
-    if (!result.ok) {
-      return reply(result.error);
-    }
-
     return reply(
       `Successfully unregistered your **${platform}** username.`
     );
@@ -695,7 +732,9 @@ async function handleCommand(interaction, env) {
     }
 
     if (!username || username.length > 100) {
-      return reply("Please enter a valid username (maximum 100 characters).");
+      return reply(
+        "Please enter a valid username (maximum 100 characters)."
+      );
     }
 
     const existing = await db(env, "get_username", {
@@ -743,8 +782,12 @@ async function handleCommand(interaction, env) {
       return reply("Invalid platform name.");
     }
 
-    if (!game || !item || !usernameInput) {
-      return reply("Please fill in all four fields.");
+    if (
+      !game || game.length > 100 ||
+      !item || item.length > 100 ||
+      !usernameInput || usernameInput.length > 100
+    ) {
+      return reply("Please fill in all four fields with valid values.");
     }
 
     let resolvedUsername = usernameInput;
@@ -758,6 +801,12 @@ async function handleCommand(interaction, env) {
 
       if (!validPlatform(requestedPlatform)) {
         return reply("Invalid registered platform reference.");
+      }
+
+      if (requestedPlatform !== platform) {
+        return reply(
+          `The username reference must match the selected platform (**${platform}**). Use \`*${platform}\`.`
+        );
       }
 
       const registered = await db(env, "get_username", {
@@ -830,13 +879,30 @@ export default {
     if (url.pathname === "/health") {
       return json({
         status: "online",
-        message: "TokenBot database is ready!"
+        message: "TokenBot database is ready!",
+        version: WORKER_VERSION
+      });
+    }
+
+    // VERSION CHECK
+
+    if (url.pathname === "/version") {
+      return json({
+        version: WORKER_VERSION,
+        commandCount: commands.length,
+        commands: commands.map(command => command.name)
       });
     }
 
     // REGISTER DISCORD SLASH COMMANDS
 
-    if (url.pathname === "/register" && request.method === "POST") {
+    if (url.pathname === "/register") {
+      if (request.method !== "POST") {
+        return json({
+          error: "Method not allowed. Use POST."
+        }, 405);
+      }
+
       const authorization = request.headers.get("Authorization");
 
       if (
@@ -853,12 +919,15 @@ export default {
 
         return json({
           status: "success",
+          version: WORKER_VERSION,
           registered: result.length,
           commands: result.map(command => command.name)
         });
+
       } catch (error) {
         return json({
           status: "error",
+          version: WORKER_VERSION,
           message: error.message
         }, 500);
       }
@@ -891,13 +960,13 @@ export default {
         });
       }
 
-      // Discord PING
+      // DISCORD PING
 
       if (interaction.type === 1) {
         return json({ type: 1 });
       }
 
-      // Slash commands
+      // SLASH COMMANDS
 
       if (interaction.type === 2) {
         try {
@@ -907,6 +976,7 @@ export default {
           );
 
           return json(response);
+
         } catch (error) {
           return json(
             reply("An unexpected error occurred. Please try again.")
