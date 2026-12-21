@@ -1,6 +1,6 @@
 
 const DISCORD_API = "https://discord.com/api/v10";
-const WORKER_VERSION = "TB-1.2";
+const WORKER_VERSION = "TB-1.3";
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -67,7 +67,8 @@ export class TokenDatabase {
 
       CREATE TABLE IF NOT EXISTS transactions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id TEXT NOT NULL,
+        user_id TEXT,
+        discord_id TEXT,
         actor_id TEXT,
         type TEXT NOT NULL,
         amount INTEGER NOT NULL,
@@ -82,6 +83,42 @@ export class TokenDatabase {
         balance_after INTEGER NOT NULL,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
       );
+    `);
+
+    // DATABASE MIGRATION
+    const columns = Array.from(
+      this.ctx.storage.sql.exec(
+        "PRAGMA table_info(transactions)"
+      )
+    ).map(column => column.name);
+
+    const migrations = {
+      user_id: "TEXT",
+      discord_id: "TEXT",
+      actor_id: "TEXT",
+      type: "TEXT NOT NULL DEFAULT 'legacy'",
+      amount: "INTEGER NOT NULL DEFAULT 0",
+      balance_after: "INTEGER NOT NULL DEFAULT 0",
+      created_at: "TEXT DEFAULT CURRENT_TIMESTAMP"
+    };
+
+    for (const [column, definition] of Object.entries(migrations)) {
+      if (!columns.includes(column)) {
+        this.ctx.storage.sql.exec(
+          `ALTER TABLE transactions ADD COLUMN ${column} ${definition}`
+        );
+      }
+    }
+
+    // Synchronize legacy and current user ID columns.
+    this.ctx.storage.sql.exec(`
+      UPDATE transactions
+      SET user_id = discord_id
+      WHERE user_id IS NULL AND discord_id IS NOT NULL;
+
+      UPDATE transactions
+      SET discord_id = user_id
+      WHERE discord_id IS NULL AND user_id IS NOT NULL;
     `);
   }
 
@@ -113,7 +150,6 @@ export class TokenDatabase {
       const { action } = body;
 
       // BALANCE
-
       if (action === "balance") {
         const user = this.getUser(body.userId);
 
@@ -124,7 +160,6 @@ export class TokenDatabase {
       }
 
       // GIVE / TAKE / RESET
-
       if (["give", "take", "reset"].includes(action)) {
         const userId = body.userId;
         const actorId = body.actorId;
@@ -187,8 +222,9 @@ export class TokenDatabase {
 
         this.ctx.storage.sql.exec(
           `INSERT INTO transactions
-           (user_id, actor_id, type, amount, balance_after)
-           VALUES (?, ?, ?, ?, ?)`,
+           (user_id, discord_id, actor_id, type, amount, balance_after)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          userId,
           userId,
           actorId || null,
           action,
@@ -203,7 +239,6 @@ export class TokenDatabase {
       }
 
       // DAILYBOT CREDIT API
-
       if (action === "credit") {
         const { userId, amount, idempotencyKey, reason } = body;
 
@@ -217,10 +252,7 @@ export class TokenDatabase {
           }, 400);
         }
 
-        if (
-          !Number.isSafeInteger(amount) ||
-          amount <= 0
-        ) {
+        if (!Number.isSafeInteger(amount) || amount <= 0) {
           return json({
             ok: false,
             error: "Invalid credit amount."
@@ -237,9 +269,6 @@ export class TokenDatabase {
             error: "Invalid idempotency key."
           }, 400);
         }
-
-        // Perform the balance update and idempotency record
-        // in one SQLite transaction.
 
         const result = this.ctx.storage.transactionSync(() => {
           const previous = this.rows(
@@ -288,8 +317,9 @@ export class TokenDatabase {
 
           this.ctx.storage.sql.exec(
             `INSERT INTO transactions
-             (user_id, actor_id, type, amount, balance_after)
-             VALUES (?, ?, ?, ?, ?)`,
+             (user_id, discord_id, actor_id, type, amount, balance_after)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            userId,
             userId,
             "DailyBot",
             "dailybot_credit",
@@ -322,7 +352,6 @@ export class TokenDatabase {
       }
 
       // GET USERNAME
-
       if (action === "get_username") {
         const result = this.rows(
           `SELECT username FROM platform_usernames
@@ -338,7 +367,6 @@ export class TokenDatabase {
       }
 
       // SET USERNAME
-
       if (action === "set_username") {
         this.ensureUser(body.userId);
 
@@ -359,7 +387,6 @@ export class TokenDatabase {
       }
 
       // REMOVE USERNAME
-
       if (action === "remove_username") {
         const existing = this.rows(
           `SELECT username FROM platform_usernames
@@ -666,10 +693,7 @@ const commands = [
       stringOption("platform", "Game platform, e.g. roblox"),
       stringOption("game", "Game name, e.g. doors"),
       stringOption("item", "What you want to buy"),
-      stringOption(
-        "username",
-        "Username, or *platform for your registered username"
-      )
+      stringOption("username", "Username, or *platform for your registered username")
     ]
   },
 
@@ -736,9 +760,7 @@ async function handleCommand(interaction, env) {
     );
   }
 
-  if (
-    ["tokenbalspect", "tokenbalancespectation", "tbs"].includes(command)
-  ) {
+  if (["tokenbalspect", "tokenbalancespectation", "tbs"].includes(command)) {
     const target = getOption(interaction, "user");
 
     const result = await db(env, "balance", {
@@ -782,22 +804,15 @@ async function handleCommand(interaction, env) {
   }
 
   if (["register", "reg"].includes(command)) {
-    const platform = cleanPlatform(
-      getOption(interaction, "platform")
-    );
-
-    const username = String(
-      getOption(interaction, "username") || ""
-    ).trim();
+    const platform = cleanPlatform(getOption(interaction, "platform"));
+    const username = String(getOption(interaction, "username") || "").trim();
 
     if (!validPlatform(platform)) {
       return reply("Invalid platform name.");
     }
 
     if (!username || username.length > 100) {
-      return reply(
-        "Please enter a valid username (maximum 100 characters)."
-      );
+      return reply("Please enter a valid username (maximum 100 characters).");
     }
 
     const existing = await db(env, "get_username", {
@@ -823,9 +838,7 @@ async function handleCommand(interaction, env) {
   }
 
   if (["unregister", "unreg"].includes(command)) {
-    const platform = cleanPlatform(
-      getOption(interaction, "platform")
-    );
+    const platform = cleanPlatform(getOption(interaction, "platform"));
 
     if (!validPlatform(platform)) {
       return reply("Invalid platform name.");
@@ -842,22 +855,15 @@ async function handleCommand(interaction, env) {
   }
 
   if (["reregister", "rereg"].includes(command)) {
-    const platform = cleanPlatform(
-      getOption(interaction, "platform")
-    );
-
-    const username = String(
-      getOption(interaction, "username") || ""
-    ).trim();
+    const platform = cleanPlatform(getOption(interaction, "platform"));
+    const username = String(getOption(interaction, "username") || "").trim();
 
     if (!validPlatform(platform)) {
       return reply("Invalid platform name.");
     }
 
     if (!username || username.length > 100) {
-      return reply(
-        "Please enter a valid username (maximum 100 characters)."
-      );
+      return reply("Please enter a valid username (maximum 100 characters).");
     }
 
     const existing = await db(env, "get_username", {
@@ -883,21 +889,10 @@ async function handleCommand(interaction, env) {
   }
 
   if (command === "requestbuy") {
-    const platform = cleanPlatform(
-      getOption(interaction, "platform")
-    );
-
-    const game = String(
-      getOption(interaction, "game") || ""
-    ).trim();
-
-    const item = String(
-      getOption(interaction, "item") || ""
-    ).trim();
-
-    const usernameInput = String(
-      getOption(interaction, "username") || ""
-    ).trim();
+    const platform = cleanPlatform(getOption(interaction, "platform"));
+    const game = String(getOption(interaction, "game") || "").trim();
+    const item = String(getOption(interaction, "item") || "").trim();
+    const usernameInput = String(getOption(interaction, "username") || "").trim();
 
     if (!validPlatform(platform)) {
       return reply("Invalid platform name.");
@@ -914,9 +909,7 @@ async function handleCommand(interaction, env) {
     let resolvedUsername = usernameInput;
 
     if (usernameInput.startsWith("*")) {
-      const requestedPlatform = cleanPlatform(
-        usernameInput.slice(1)
-      );
+      const requestedPlatform = cleanPlatform(usernameInput.slice(1));
 
       if (!validPlatform(requestedPlatform)) {
         return reply("Invalid registered platform reference.");
@@ -946,11 +939,7 @@ async function handleCommand(interaction, env) {
       userId: actorId
     });
 
-    const discordDisplayName = getDisplayName(
-      interaction,
-      actor
-    );
-
+    const discordDisplayName = getDisplayName(interaction, actor);
     const discordUsername = `@${actor.username}`;
 
     const message =
@@ -972,15 +961,11 @@ His/Her ${platform} username is ${resolvedUsername}
       );
     }
 
-    return reply(
-      "Your Buy Request has been successfully sent to the owner!"
-    );
+    return reply("Your Buy Request has been successfully sent to the owner!");
   }
 
   if (command === "youtubeverify") {
-    return reply(
-      "YouTube verification isn't configured yet."
-    );
+    return reply("YouTube verification isn't configured yet.");
   }
 
   return reply("Unknown command.");
@@ -1027,10 +1012,7 @@ async function handleCreditAPI(request, env) {
 
   const idempotencyKey = request.headers.get("Idempotency-Key");
 
-  if (
-    !idempotencyKey ||
-    idempotencyKey !== body.idempotency_key
-  ) {
+  if (!idempotencyKey || idempotencyKey !== body.idempotency_key) {
     return json({
       ok: false,
       error: "Missing or mismatched idempotency key."
@@ -1075,8 +1057,6 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
-    // HEALTH CHECK
-
     if (url.pathname === "/health") {
       return json({
         status: "online",
@@ -1084,8 +1064,6 @@ export default {
         version: WORKER_VERSION
       });
     }
-
-    // VERSION CHECK
 
     if (url.pathname === "/version") {
       return json({
@@ -1095,13 +1073,9 @@ export default {
       });
     }
 
-    // DAILYBOT CREDIT API
-
     if (url.pathname === "/api/credit") {
       return handleCreditAPI(request, env);
     }
-
-    // REGISTER DISCORD SLASH COMMANDS
 
     if (url.pathname === "/register") {
       if (request.method !== "POST") {
@@ -1140,8 +1114,6 @@ export default {
       }
     }
 
-    // DISCORD INTERACTIONS
-
     if (request.method === "POST" && url.pathname === "/") {
       const body = await request.text();
 
@@ -1173,14 +1145,12 @@ export default {
 
       if (interaction.type === 2) {
         try {
-          const response = await handleCommand(
-            interaction,
-            env
-          );
-
+          const response = await handleCommand(interaction, env);
           return json(response);
 
-        } catch {
+        } catch (error) {
+          console.error("[COMMAND ERROR]", error.message);
+
           return json(
             reply("An unexpected error occurred. Please try again.")
           );
