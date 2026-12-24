@@ -1,6 +1,6 @@
 
 const DISCORD_API = "https://discord.com/api/v10";
-const WORKER_VERSION = "UB-1.3";
+const WORKER_VERSION = "UB-1.4";
 
 const REWARDS = {
   daily: 86400000,
@@ -10,11 +10,39 @@ const REWARDS = {
 };
 
 const DEFAULTS = {
-  daily: 10,
-  weekly: 50,
-  monthly: 250,
-  annually: 2000
+  daily: "10",
+  weekly: "50",
+  monthly: "250",
+  annually: "2000"
 };
+
+// ------------------------------------
+// BIGINT HELPERS
+// ------------------------------------
+
+function parseBigInt(value, positive = false) {
+  const string = String(value ?? "").trim();
+
+  if (!/^\d{1,200}$/.test(string)) return null;
+
+  try {
+    const number = BigInt(string);
+
+    if (positive && number <= 0n) return null;
+
+    return number;
+  } catch {
+    return null;
+  }
+}
+
+function formatTokens(value) {
+  return BigInt(String(value ?? "0")).toLocaleString("en-US");
+}
+
+function tokenString(value) {
+  return BigInt(value).toString();
+}
 
 // ------------------------------------
 // GENERAL HELPERS
@@ -46,9 +74,7 @@ async function verifyDiscordRequest(request, body, publicKey) {
     const signature = request.headers.get("X-Signature-Ed25519");
     const timestamp = request.headers.get("X-Signature-Timestamp");
 
-    if (!signature || !timestamp || !publicKey) {
-      return false;
-    }
+    if (!signature || !timestamp || !publicKey) return false;
 
     const key = await crypto.subtle.importKey(
       "raw",
@@ -181,7 +207,7 @@ export class TokenDatabase {
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS users (
         discord_id TEXT PRIMARY KEY,
-        balance INTEGER NOT NULL DEFAULT 50,
+        balance TEXT NOT NULL DEFAULT '50',
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
       );
 
@@ -208,22 +234,22 @@ export class TokenDatabase {
         actor_id TEXT,
         type TEXT NOT NULL DEFAULT 'legacy',
         action TEXT NOT NULL DEFAULT 'legacy',
-        amount INTEGER NOT NULL DEFAULT 0,
-        balance_after INTEGER NOT NULL DEFAULT 0,
+        amount TEXT NOT NULL DEFAULT '0',
+        balance_after TEXT NOT NULL DEFAULT '0',
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
       );
 
       CREATE TABLE IF NOT EXISTS api_idempotency (
         idempotency_key TEXT PRIMARY KEY,
         user_id TEXT NOT NULL,
-        amount INTEGER NOT NULL,
-        balance_after INTEGER NOT NULL,
+        amount TEXT NOT NULL,
+        balance_after TEXT NOT NULL,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
       );
 
       CREATE TABLE IF NOT EXISTS settings (
         reward TEXT PRIMARY KEY,
-        amount INTEGER NOT NULL
+        amount TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS claims (
@@ -242,56 +268,7 @@ export class TokenDatabase {
       );
     `);
 
-    // --------------------------------
-    // TRANSACTION TABLE MIGRATION
-    // --------------------------------
-
-    const columns = Array.from(
-      this.ctx.storage.sql.exec(
-        "PRAGMA table_info(transactions)"
-      )
-    ).map(column => column.name);
-
-    const migrations = {
-      user_id: "TEXT",
-      discord_id: "TEXT",
-      actor_id: "TEXT",
-      type: "TEXT NOT NULL DEFAULT 'legacy'",
-      action: "TEXT NOT NULL DEFAULT 'legacy'",
-      amount: "INTEGER NOT NULL DEFAULT 0",
-      balance_after: "INTEGER NOT NULL DEFAULT 0",
-      created_at: "TEXT"
-    };
-
-    for (const [column, definition] of Object.entries(migrations)) {
-      if (!columns.includes(column)) {
-        this.ctx.storage.sql.exec(
-          `ALTER TABLE transactions ADD COLUMN ${column} ${definition}`
-        );
-      }
-    }
-
-    this.ctx.storage.sql.exec(`
-      UPDATE transactions
-      SET user_id = discord_id
-      WHERE user_id IS NULL AND discord_id IS NOT NULL;
-
-      UPDATE transactions
-      SET discord_id = user_id
-      WHERE discord_id IS NULL AND user_id IS NOT NULL;
-
-      UPDATE transactions
-      SET created_at = CURRENT_TIMESTAMP
-      WHERE created_at IS NULL;
-
-      UPDATE transactions
-      SET action = type
-      WHERE action IS NULL OR action = '';
-    `);
-
-    // --------------------------------
-    // DEFAULT REWARD SETTINGS
-    // --------------------------------
+    this.migrateBigIntStorage();
 
     for (const [reward, amount] of Object.entries(DEFAULTS)) {
       this.ctx.storage.sql.exec(
@@ -310,37 +287,236 @@ export class TokenDatabase {
   }
 
   // --------------------------------
+  // BIGINT STORAGE MIGRATION
+  // --------------------------------
+
+  migrateBigIntStorage() {
+    this.ctx.storage.transactionSync(() => {
+      // USERS
+
+      let columns = this.rows(
+        "PRAGMA table_info(users)"
+      );
+
+      const balanceColumn = columns.find(
+        column => column.name === "balance"
+      );
+
+      if (balanceColumn && balanceColumn.type.toUpperCase() !== "TEXT") {
+        this.ctx.storage.sql.exec(`
+          CREATE TABLE users_bigint_new (
+            discord_id TEXT PRIMARY KEY,
+            balance TEXT NOT NULL DEFAULT '50',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+          );
+
+          INSERT INTO users_bigint_new
+            (discord_id, balance, created_at)
+          SELECT
+            discord_id,
+            CAST(balance AS TEXT),
+            created_at
+          FROM users;
+
+          DROP TABLE users;
+
+          ALTER TABLE users_bigint_new RENAME TO users;
+        `);
+      }
+
+      // TRANSACTIONS: ensure legacy columns exist first.
+
+      columns = this.rows(
+        "PRAGMA table_info(transactions)"
+      );
+
+      const migrations = {
+        user_id: "TEXT",
+        discord_id: "TEXT",
+        actor_id: "TEXT",
+        type: "TEXT NOT NULL DEFAULT 'legacy'",
+        action: "TEXT NOT NULL DEFAULT 'legacy'",
+        amount: "INTEGER NOT NULL DEFAULT 0",
+        balance_after: "INTEGER NOT NULL DEFAULT 0",
+        created_at: "TEXT"
+      };
+
+      for (const [column, definition] of Object.entries(migrations)) {
+        if (!columns.some(item => item.name === column)) {
+          this.ctx.storage.sql.exec(
+            `ALTER TABLE transactions ADD COLUMN ${column} ${definition}`
+          );
+        }
+      }
+
+      this.ctx.storage.sql.exec(`
+        UPDATE transactions
+        SET user_id = discord_id
+        WHERE user_id IS NULL AND discord_id IS NOT NULL;
+
+        UPDATE transactions
+        SET discord_id = user_id
+        WHERE discord_id IS NULL AND user_id IS NOT NULL;
+
+        UPDATE transactions
+        SET created_at = CURRENT_TIMESTAMP
+        WHERE created_at IS NULL;
+
+        UPDATE transactions
+        SET action = type
+        WHERE action IS NULL OR action = '';
+      `);
+
+      columns = this.rows(
+        "PRAGMA table_info(transactions)"
+      );
+
+      const amountColumn = columns.find(
+        column => column.name === "amount"
+      );
+
+      const afterColumn = columns.find(
+        column => column.name === "balance_after"
+      );
+
+      if (
+        amountColumn?.type.toUpperCase() !== "TEXT" ||
+        afterColumn?.type.toUpperCase() !== "TEXT"
+      ) {
+        this.ctx.storage.sql.exec(`
+          CREATE TABLE transactions_bigint_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT,
+            discord_id TEXT,
+            actor_id TEXT,
+            type TEXT NOT NULL DEFAULT 'legacy',
+            action TEXT NOT NULL DEFAULT 'legacy',
+            amount TEXT NOT NULL DEFAULT '0',
+            balance_after TEXT NOT NULL DEFAULT '0',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+          );
+
+          INSERT INTO transactions_bigint_new
+            (id, user_id, discord_id, actor_id, type, action,
+             amount, balance_after, created_at)
+          SELECT
+            id, user_id, discord_id, actor_id, type, action,
+            CAST(amount AS TEXT),
+            CAST(balance_after AS TEXT),
+            created_at
+          FROM transactions;
+
+          DROP TABLE transactions;
+
+          ALTER TABLE transactions_bigint_new RENAME TO transactions;
+        `);
+      }
+
+      // API IDEMPOTENCY
+
+      columns = this.rows(
+        "PRAGMA table_info(api_idempotency)"
+      );
+
+      const apiAmount = columns.find(
+        column => column.name === "amount"
+      );
+
+      const apiBalance = columns.find(
+        column => column.name === "balance_after"
+      );
+
+      if (
+        apiAmount?.type.toUpperCase() !== "TEXT" ||
+        apiBalance?.type.toUpperCase() !== "TEXT"
+      ) {
+        this.ctx.storage.sql.exec(`
+          CREATE TABLE api_idempotency_bigint_new (
+            idempotency_key TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            amount TEXT NOT NULL,
+            balance_after TEXT NOT NULL,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+          );
+
+          INSERT INTO api_idempotency_bigint_new
+            (idempotency_key, user_id, amount, balance_after, created_at)
+          SELECT
+            idempotency_key,
+            user_id,
+            CAST(amount AS TEXT),
+            CAST(balance_after AS TEXT),
+            created_at
+          FROM api_idempotency;
+
+          DROP TABLE api_idempotency;
+
+          ALTER TABLE api_idempotency_bigint_new
+          RENAME TO api_idempotency;
+        `);
+      }
+
+      // SETTINGS
+
+      columns = this.rows(
+        "PRAGMA table_info(settings)"
+      );
+
+      const settingsAmount = columns.find(
+        column => column.name === "amount"
+      );
+
+      if (settingsAmount?.type.toUpperCase() !== "TEXT") {
+        this.ctx.storage.sql.exec(`
+          CREATE TABLE settings_bigint_new (
+            reward TEXT PRIMARY KEY,
+            amount TEXT NOT NULL
+          );
+
+          INSERT INTO settings_bigint_new (reward, amount)
+          SELECT reward, CAST(amount AS TEXT)
+          FROM settings;
+
+          DROP TABLE settings;
+
+          ALTER TABLE settings_bigint_new RENAME TO settings;
+        `);
+      }
+    });
+  }
+
+  // --------------------------------
   // ENSURE USER + INITIAL COOLDOWNS
   // --------------------------------
 
   ensureUser(userId) {
-    const existing = this.rows(
-      "SELECT discord_id FROM users WHERE discord_id = ?",
-      userId
-    )[0];
+    this.ctx.storage.transactionSync(() => {
+      const existing = this.rows(
+        "SELECT discord_id FROM users WHERE discord_id = ?",
+        userId
+      )[0];
 
-    // Existing users keep their balances and cooldown timestamps.
-    if (existing) return;
+      if (existing) return;
 
-    const joinedAt = Date.now();
+      const joinedAt = Date.now();
 
-    this.ctx.storage.sql.exec(
-      `INSERT OR IGNORE INTO users (discord_id, balance)
-       VALUES (?, 50)`,
-      userId
-    );
-
-    // Start every reward cooldown when the user is first recorded.
-    for (const reward of Object.keys(REWARDS)) {
       this.ctx.storage.sql.exec(
-        `INSERT OR IGNORE INTO claims
-         (user_id, reward, claimed_at)
-         VALUES (?, ?, ?)`,
-        userId,
-        reward,
-        joinedAt
+        `INSERT OR IGNORE INTO users (discord_id, balance)
+         VALUES (?, '50')`,
+        userId
       );
-    }
+
+      for (const reward of Object.keys(REWARDS)) {
+        this.ctx.storage.sql.exec(
+          `INSERT OR IGNORE INTO claims
+           (user_id, reward, claimed_at)
+           VALUES (?, ?, ?)`,
+          userId,
+          reward,
+          joinedAt
+        );
+      }
+    });
   }
 
   getUser(userId) {
@@ -352,41 +528,44 @@ export class TokenDatabase {
     )[0];
   }
 
+  // --------------------------------
+  // DATABASE ACTIONS
+  // --------------------------------
+
   async fetch(request) {
     try {
       const body = await request.json();
       const { action } = body;
 
-      // --------------------------------
       // BALANCE
-      // --------------------------------
 
       if (action === "balance") {
         const user = this.getUser(body.userId);
 
         return json({
           ok: true,
-          balance: user.balance
+          balance: String(user.balance)
         });
       }
 
-      // --------------------------------
       // GIVE / TAKE / RESET
-      // --------------------------------
 
       if (["give", "take", "reset"].includes(action)) {
         const userId = body.userId;
         const actorId = body.actorId;
-        const amount = Number(body.amount || 0);
 
         this.ensureUser(userId);
 
         const user = this.getUser(userId);
-        let newBalance = user.balance;
-        let transactionAmount = 0;
+        const currentBalance = BigInt(user.balance);
+
+        let newBalance = currentBalance;
+        let transactionAmount = 0n;
 
         if (action === "give") {
-          if (!Number.isSafeInteger(amount) || amount <= 0) {
+          const amount = parseBigInt(body.amount, true);
+
+          if (amount === null) {
             return json({
               ok: false,
               error: "Invalid amount."
@@ -395,24 +574,19 @@ export class TokenDatabase {
 
           newBalance += amount;
           transactionAmount = amount;
-
-          if (!Number.isSafeInteger(newBalance)) {
-            return json({
-              ok: false,
-              error: "Balance limit exceeded."
-            }, 400);
-          }
         }
 
         if (action === "take") {
-          if (!Number.isSafeInteger(amount) || amount <= 0) {
+          const amount = parseBigInt(body.amount, true);
+
+          if (amount === null) {
             return json({
               ok: false,
               error: "Invalid amount."
             }, 400);
           }
 
-          if (user.balance < amount) {
+          if (currentBalance < amount) {
             return json({
               ok: false,
               error: "Insufficient balance."
@@ -424,38 +598,41 @@ export class TokenDatabase {
         }
 
         if (action === "reset") {
-          newBalance = 50;
-          transactionAmount = newBalance - user.balance;
+          newBalance = 50n;
+          transactionAmount = newBalance - currentBalance;
         }
 
-        this.ctx.storage.sql.exec(
-          "UPDATE users SET balance = ? WHERE discord_id = ?",
-          newBalance,
-          userId
-        );
+        const balanceText = newBalance.toString();
+        const amountText = transactionAmount.toString();
 
-        this.ctx.storage.sql.exec(
-          `INSERT INTO transactions
-           (user_id, discord_id, actor_id, type, action, amount, balance_after)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          userId,
-          userId,
-          actorId || null,
-          action,
-          action,
-          transactionAmount,
-          newBalance
-        );
+        this.ctx.storage.transactionSync(() => {
+          this.ctx.storage.sql.exec(
+            "UPDATE users SET balance = ? WHERE discord_id = ?",
+            balanceText,
+            userId
+          );
+
+          this.ctx.storage.sql.exec(
+            `INSERT INTO transactions
+             (user_id, discord_id, actor_id, type, action, amount, balance_after)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            userId,
+            userId,
+            actorId || null,
+            action,
+            action,
+            amountText,
+            balanceText
+          );
+        });
 
         return json({
           ok: true,
-          balance: newBalance
+          balance: balanceText
         });
       }
 
-      // --------------------------------
       // REWARD CONFIGURATION
-      // --------------------------------
 
       if (action === "config") {
         const rewards = {};
@@ -463,7 +640,7 @@ export class TokenDatabase {
         for (const row of this.rows(
           "SELECT reward, amount FROM settings"
         )) {
-          rewards[row.reward] = row.amount;
+          rewards[row.reward] = String(row.amount);
         }
 
         return json({
@@ -472,9 +649,7 @@ export class TokenDatabase {
         });
       }
 
-      // --------------------------------
       // SET REWARDS
-      // --------------------------------
 
       if (action === "set") {
         if (!Object.hasOwn(DEFAULTS, body.reward)) {
@@ -484,10 +659,9 @@ export class TokenDatabase {
           }, 400);
         }
 
-        if (
-          !Number.isSafeInteger(body.amount) ||
-          body.amount <= 0
-        ) {
+        const amount = parseBigInt(body.amount, true);
+
+        if (amount === null) {
           return json({
             ok: false,
             error: "Invalid reward amount."
@@ -496,16 +670,14 @@ export class TokenDatabase {
 
         this.ctx.storage.sql.exec(
           "UPDATE settings SET amount = ? WHERE reward = ?",
-          body.amount,
+          amount.toString(),
           body.reward
         );
 
         return json({ ok: true });
       }
 
-      // --------------------------------
       // RESERVE REWARD CLAIM
-      // --------------------------------
 
       if (action === "reserve") {
         const { userId, reward, now, cooldown } = body;
@@ -524,7 +696,6 @@ export class TokenDatabase {
           }, 400);
         }
 
-        // Create new users and initialize their cooldown timestamps.
         this.ensureUser(userId);
 
         const last = this.rows(
@@ -581,9 +752,7 @@ export class TokenDatabase {
         });
       }
 
-      // --------------------------------
       // COMMIT REWARD CLAIM
-      // --------------------------------
 
       if (action === "commit") {
         const pending = this.rows(
@@ -622,9 +791,7 @@ export class TokenDatabase {
         return json({ ok: true });
       }
 
-      // --------------------------------
       // RELEASE REWARD CLAIM
-      // --------------------------------
 
       if (action === "release") {
         this.ctx.storage.sql.exec(
@@ -640,9 +807,7 @@ export class TokenDatabase {
         return json({ ok: true });
       }
 
-      // --------------------------------
       // CREDIT REWARD
-      // --------------------------------
 
       if (action === "credit") {
         const {
@@ -662,7 +827,9 @@ export class TokenDatabase {
           }, 400);
         }
 
-        if (!Number.isSafeInteger(amount) || amount <= 0) {
+        const parsedAmount = parseBigInt(amount, true);
+
+        if (parsedAmount === null) {
           return json({
             ok: false,
             error: "Invalid credit amount."
@@ -687,6 +854,8 @@ export class TokenDatabase {
           }, 400);
         }
 
+        const amountText = parsedAmount.toString();
+
         const result = this.ctx.storage.transactionSync(() => {
           const previous = this.rows(
             `SELECT user_id, amount, balance_after
@@ -698,7 +867,7 @@ export class TokenDatabase {
           if (previous) {
             if (
               previous.user_id !== userId ||
-              previous.amount !== amount
+              BigInt(previous.amount) !== parsedAmount
             ) {
               return {
                 ok: false,
@@ -710,25 +879,19 @@ export class TokenDatabase {
             return {
               ok: true,
               duplicate: true,
-              balance: previous.balance_after
+              balance: String(previous.balance_after)
             };
           }
 
           this.ensureUser(userId);
 
           const user = this.getUser(userId);
-          const newBalance = user.balance + amount;
-
-          if (!Number.isSafeInteger(newBalance)) {
-            return {
-              ok: false,
-              error: "Balance limit exceeded."
-            };
-          }
+          const newBalance = BigInt(user.balance) + parsedAmount;
+          const balanceText = newBalance.toString();
 
           this.ctx.storage.sql.exec(
             "UPDATE users SET balance = ? WHERE discord_id = ?",
-            newBalance,
+            balanceText,
             userId
           );
 
@@ -741,8 +904,8 @@ export class TokenDatabase {
             "Reward System",
             `${reward}_reward`,
             `${reward}_reward`,
-            amount,
-            newBalance
+            amountText,
+            balanceText
           );
 
           this.ctx.storage.sql.exec(
@@ -751,14 +914,14 @@ export class TokenDatabase {
              VALUES (?, ?, ?, ?)`,
             idempotencyKey,
             userId,
-            amount,
-            newBalance
+            amountText,
+            balanceText
           );
 
           return {
             ok: true,
             duplicate: false,
-            balance: newBalance
+            balance: balanceText
           };
         });
 
@@ -769,9 +932,7 @@ export class TokenDatabase {
         return json(result);
       }
 
-      // --------------------------------
       // GET USERNAME
-      // --------------------------------
 
       if (action === "get_username") {
         const result = this.rows(
@@ -787,9 +948,7 @@ export class TokenDatabase {
         });
       }
 
-      // --------------------------------
       // SET USERNAME
-      // --------------------------------
 
       if (action === "set_username") {
         this.ensureUser(body.userId);
@@ -810,9 +969,7 @@ export class TokenDatabase {
         return json({ ok: true });
       }
 
-      // --------------------------------
       // REMOVE USERNAME
-      // --------------------------------
 
       if (action === "remove_username") {
         const existing = this.rows(
@@ -861,7 +1018,6 @@ export class TokenDatabase {
 
 const STRING = 3;
 const USER = 6;
-const INTEGER = 4;
 
 function stringOption(name, description, required = true) {
   return {
@@ -881,13 +1037,14 @@ function userOption(name = "user") {
   };
 }
 
-function integerOption(name = "amount") {
+function amountOption(name = "amount") {
   return {
-    type: INTEGER,
+    type: STRING,
     name,
-    description: "Enter an amount",
+    description: "Enter a positive whole-number token amount",
     required: true,
-    min_value: 1
+    min_length: 1,
+    max_length: 200
   };
 }
 
@@ -915,13 +1072,13 @@ const commands = [
   {
     name: "give",
     description: "Give tokens to a user",
-    options: [userOption(), integerOption()]
+    options: [userOption(), amountOption()]
   },
 
   {
     name: "take",
     description: "Take tokens from a user",
-    options: [userOption(), integerOption()]
+    options: [userOption(), amountOption()]
   },
 
   {
@@ -1001,9 +1158,7 @@ const commands = [
   ...Object.keys(REWARDS).map(reward => ({
     name: "set" + reward,
     description: `Set the ${reward} reward amount.`,
-    options: [
-      integerOption()
-    ]
+    options: [amountOption()]
   })),
 
   {
@@ -1105,7 +1260,7 @@ function buildBuyRequestCard(data) {
           {
             type: 10,
             content:
-              `**He/She has ${balance.toLocaleString()} Token(s)!**`
+              `**He/She has ${formatTokens(balance)} Token(s)!**`
           },
           {
             type: 14,
@@ -1199,7 +1354,7 @@ async function handleCommand(interaction, env) {
     });
 
     return reply(
-      `You have **${result.balance.toLocaleString()} Token(s)!**`
+      `You have **${formatTokens(result.balance)} Token(s)!**`
     );
   }
 
@@ -1213,7 +1368,7 @@ async function handleCommand(interaction, env) {
     });
 
     return reply(
-      `<@${target}> has **${result.balance.toLocaleString()} Token(s)!**`
+      `<@${target}> has **${formatTokens(result.balance)} Token(s)!**`
     );
   }
 
@@ -1225,7 +1380,15 @@ async function handleCommand(interaction, env) {
     }
 
     const target = getOption(interaction, "user");
-    const amount = getOption(interaction, "amount");
+    const rawAmount = getOption(interaction, "amount");
+
+    if (command !== "reset" && parseBigInt(rawAmount, true) === null) {
+      return reply("Please enter a valid positive whole-number amount.");
+    }
+
+    const amount = command === "reset"
+      ? undefined
+      : parseBigInt(rawAmount, true).toString();
 
     const result = await db(env, command, {
       userId: target,
@@ -1235,13 +1398,13 @@ async function handleCommand(interaction, env) {
 
     if (command === "give") {
       return reply(
-        `Successfully gave **${amount.toLocaleString()} Token(s)** to <@${target}>. New balance: **${result.balance.toLocaleString()}**.`
+        `Successfully gave **${formatTokens(amount)} Token(s)** to <@${target}>. New balance: **${formatTokens(result.balance)}**.`
       );
     }
 
     if (command === "take") {
       return reply(
-        `Successfully took **${amount.toLocaleString()} Token(s)** from <@${target}>. New balance: **${result.balance.toLocaleString()}**.`
+        `Successfully took **${formatTokens(amount)} Token(s)** from <@${target}>. New balance: **${formatTokens(result.balance)}**.`
       );
     }
 
@@ -1434,23 +1597,24 @@ async function handleCommand(interaction, env) {
     }
 
     const reward = command.slice(3);
-    const amount = getOption(interaction, "amount");
+    const rawAmount = getOption(interaction, "amount");
+    const amount = parseBigInt(rawAmount, true);
 
     if (!Object.hasOwn(REWARDS, reward)) {
       return reply("Invalid reward type.");
     }
 
-    if (!Number.isSafeInteger(amount) || amount <= 0) {
-      return reply("Please enter a valid positive number.");
+    if (amount === null) {
+      return reply("Please enter a valid positive whole-number amount.");
     }
 
     await db(env, "set", {
       reward,
-      amount
+      amount: amount.toString()
     });
 
     return reply(
-      `The ${reward} reward has been updated to ${amount.toLocaleString()} tokens.`
+      `The ${reward} reward has been updated to ${formatTokens(amount)} tokens.`
     );
   }
 
@@ -1464,9 +1628,9 @@ async function handleCommand(interaction, env) {
     }
 
     const config = await db(env, "config");
-    const amount = config.rewards[reward];
+    const amount = parseBigInt(config.rewards[reward], true);
 
-    if (!Number.isSafeInteger(amount) || amount <= 0) {
+    if (amount === null) {
       return reply("This reward is currently unavailable.");
     }
 
@@ -1495,7 +1659,7 @@ async function handleCommand(interaction, env) {
     try {
       await db(env, "credit", {
         userId: actorId,
-        amount,
+        amount: amount.toString(),
         reward,
         idempotencyKey: reservation.idempotencyKey
       });
@@ -1508,7 +1672,7 @@ async function handleCommand(interaction, env) {
       });
 
       return reply(
-        `Successfully claimed your ${reward} reward of ${amount.toLocaleString()} tokens!`
+        `Successfully claimed your ${reward} reward of ${formatTokens(amount)} tokens!`
       );
 
     } catch (error) {
