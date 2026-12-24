@@ -1,6 +1,6 @@
 
 const DISCORD_API = "https://discord.com/api/v10";
-const WORKER_VERSION = "UB-1.2";
+const WORKER_VERSION = "UB-1.3";
 
 const REWARDS = {
   daily: 86400000,
@@ -309,12 +309,38 @@ export class TokenDatabase {
     );
   }
 
+  // --------------------------------
+  // ENSURE USER + INITIAL COOLDOWNS
+  // --------------------------------
+
   ensureUser(userId) {
+    const existing = this.rows(
+      "SELECT discord_id FROM users WHERE discord_id = ?",
+      userId
+    )[0];
+
+    // Existing users keep their balances and cooldown timestamps.
+    if (existing) return;
+
+    const joinedAt = Date.now();
+
     this.ctx.storage.sql.exec(
       `INSERT OR IGNORE INTO users (discord_id, balance)
        VALUES (?, 50)`,
       userId
     );
+
+    // Start every reward cooldown when the user is first recorded.
+    for (const reward of Object.keys(REWARDS)) {
+      this.ctx.storage.sql.exec(
+        `INSERT OR IGNORE INTO claims
+         (user_id, reward, claimed_at)
+         VALUES (?, ?, ?)`,
+        userId,
+        reward,
+        joinedAt
+      );
+    }
   }
 
   getUser(userId) {
@@ -428,7 +454,7 @@ export class TokenDatabase {
       }
 
       // --------------------------------
-      // DAILY REWARD CONFIGURATION
+      // REWARD CONFIGURATION
       // --------------------------------
 
       if (action === "config") {
@@ -497,6 +523,9 @@ export class TokenDatabase {
             error: "Invalid claim request."
           }, 400);
         }
+
+        // Create new users and initialize their cooldown timestamps.
+        this.ensureUser(userId);
 
         const last = this.rows(
           `SELECT claimed_at FROM claims
