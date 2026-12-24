@@ -1,6 +1,5 @@
-
 const DISCORD_API = "https://discord.com/api/v10";
-const WORKER_VERSION = "UB-1.4";
+const WORKER_VERSION = "UB-1.5";
 
 const REWARDS = {
   daily: 86400000,
@@ -27,9 +26,7 @@ function parseBigInt(value, positive = false) {
 
   try {
     const number = BigInt(string);
-
     if (positive && number <= 0n) return null;
-
     return number;
   } catch {
     return null;
@@ -292,17 +289,40 @@ export class TokenDatabase {
 
   migrateBigIntStorage() {
     this.ctx.storage.transactionSync(() => {
+
       // USERS
 
-      let columns = this.rows(
-        "PRAGMA table_info(users)"
-      );
+      let columns = this.rows("PRAGMA table_info(users)");
+
+      if (!columns.some(column => column.name === "balance")) {
+        this.ctx.storage.sql.exec(`
+          ALTER TABLE users
+          ADD COLUMN balance TEXT NOT NULL DEFAULT '50'
+        `);
+      }
+
+      columns = this.rows("PRAGMA table_info(users)");
+
+      if (!columns.some(column => column.name === "created_at")) {
+        this.ctx.storage.sql.exec(`
+          ALTER TABLE users
+          ADD COLUMN created_at TEXT
+        `);
+      }
+
+      this.ctx.storage.sql.exec(`
+        UPDATE users
+        SET created_at = CURRENT_TIMESTAMP
+        WHERE created_at IS NULL
+      `);
+
+      columns = this.rows("PRAGMA table_info(users)");
 
       const balanceColumn = columns.find(
         column => column.name === "balance"
       );
 
-      if (balanceColumn && balanceColumn.type.toUpperCase() !== "TEXT") {
+      if (balanceColumn.type.toUpperCase() !== "TEXT") {
         this.ctx.storage.sql.exec(`
           CREATE TABLE users_bigint_new (
             discord_id TEXT PRIMARY KEY,
@@ -324,13 +344,11 @@ export class TokenDatabase {
         `);
       }
 
-      // TRANSACTIONS: ensure legacy columns exist first.
+      // TRANSACTIONS
 
-      columns = this.rows(
-        "PRAGMA table_info(transactions)"
-      );
+      columns = this.rows("PRAGMA table_info(transactions)");
 
-      const migrations = {
+      const transactionMigrations = {
         user_id: "TEXT",
         discord_id: "TEXT",
         actor_id: "TEXT",
@@ -341,7 +359,7 @@ export class TokenDatabase {
         created_at: "TEXT"
       };
 
-      for (const [column, definition] of Object.entries(migrations)) {
+      for (const [column, definition] of Object.entries(transactionMigrations)) {
         if (!columns.some(item => item.name === column)) {
           this.ctx.storage.sql.exec(
             `ALTER TABLE transactions ADD COLUMN ${column} ${definition}`
@@ -367,9 +385,7 @@ export class TokenDatabase {
         WHERE action IS NULL OR action = '';
       `);
 
-      columns = this.rows(
-        "PRAGMA table_info(transactions)"
-      );
+      columns = this.rows("PRAGMA table_info(transactions)");
 
       const amountColumn = columns.find(
         column => column.name === "amount"
@@ -414,9 +430,31 @@ export class TokenDatabase {
 
       // API IDEMPOTENCY
 
-      columns = this.rows(
-        "PRAGMA table_info(api_idempotency)"
-      );
+      columns = this.rows("PRAGMA table_info(api_idempotency)");
+
+      const apiMigrations = {
+        idempotency_key: "TEXT",
+        user_id: "TEXT",
+        amount: "INTEGER NOT NULL DEFAULT 0",
+        balance_after: "INTEGER NOT NULL DEFAULT 0",
+        created_at: "TEXT"
+      };
+
+      for (const [column, definition] of Object.entries(apiMigrations)) {
+        if (!columns.some(item => item.name === column)) {
+          this.ctx.storage.sql.exec(
+            `ALTER TABLE api_idempotency ADD COLUMN ${column} ${definition}`
+          );
+        }
+      }
+
+      this.ctx.storage.sql.exec(`
+        UPDATE api_idempotency
+        SET created_at = CURRENT_TIMESTAMP
+        WHERE created_at IS NULL
+      `);
+
+      columns = this.rows("PRAGMA table_info(api_idempotency)");
 
       const apiAmount = columns.find(
         column => column.name === "amount"
@@ -439,15 +477,16 @@ export class TokenDatabase {
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
           );
 
-          INSERT INTO api_idempotency_bigint_new
+          INSERT OR IGNORE INTO api_idempotency_bigint_new
             (idempotency_key, user_id, amount, balance_after, created_at)
           SELECT
             idempotency_key,
-            user_id,
+            COALESCE(user_id, ''),
             CAST(amount AS TEXT),
             CAST(balance_after AS TEXT),
             created_at
-          FROM api_idempotency;
+          FROM api_idempotency
+          WHERE idempotency_key IS NOT NULL;
 
           DROP TABLE api_idempotency;
 
@@ -458,9 +497,23 @@ export class TokenDatabase {
 
       // SETTINGS
 
-      columns = this.rows(
-        "PRAGMA table_info(settings)"
-      );
+      columns = this.rows("PRAGMA table_info(settings)");
+
+      if (!columns.some(column => column.name === "amount")) {
+        this.ctx.storage.sql.exec(`
+          ALTER TABLE settings
+          ADD COLUMN amount TEXT NOT NULL DEFAULT '0'
+        `);
+      }
+
+      columns = this.rows("PRAGMA table_info(settings)");
+
+      if (!columns.some(column => column.name === "reward")) {
+        this.ctx.storage.sql.exec(`
+          ALTER TABLE settings
+          ADD COLUMN reward TEXT
+        `);
+      }
 
       const settingsAmount = columns.find(
         column => column.name === "amount"
@@ -473,9 +526,10 @@ export class TokenDatabase {
             amount TEXT NOT NULL
           );
 
-          INSERT INTO settings_bigint_new (reward, amount)
+          INSERT OR IGNORE INTO settings_bigint_new (reward, amount)
           SELECT reward, CAST(amount AS TEXT)
-          FROM settings;
+          FROM settings
+          WHERE reward IS NOT NULL;
 
           DROP TABLE settings;
 
@@ -883,9 +937,41 @@ export class TokenDatabase {
             };
           }
 
-          this.ensureUser(userId);
+          // Create the user inside the current transaction.
+          // Do not call ensureUser() or getUser() here because
+          // they open their own transactionSync().
 
-          const user = this.getUser(userId);
+          const existingUser = this.rows(
+            "SELECT discord_id FROM users WHERE discord_id = ?",
+            userId
+          )[0];
+
+          if (!existingUser) {
+            const joinedAt = Date.now();
+
+            this.ctx.storage.sql.exec(
+              `INSERT OR IGNORE INTO users (discord_id, balance)
+               VALUES (?, '50')`,
+              userId
+            );
+
+            for (const rewardName of Object.keys(REWARDS)) {
+              this.ctx.storage.sql.exec(
+                `INSERT OR IGNORE INTO claims
+                 (user_id, reward, claimed_at)
+                 VALUES (?, ?, ?)`,
+                userId,
+                rewardName,
+                joinedAt
+              );
+            }
+          }
+
+          const user = this.rows(
+            "SELECT * FROM users WHERE discord_id = ?",
+            userId
+          )[0];
+
           const newBalance = BigInt(user.balance) + parsedAmount;
           const balanceText = newBalance.toString();
 
